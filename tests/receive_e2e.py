@@ -6,6 +6,7 @@ import contextlib
 import json
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import tempfile
 import time
@@ -31,7 +32,7 @@ def exercise(client, sender, relay_binaries, root, stack):
     relay = Relay(relay_binaries, root, key, token, ca)
     stack.callback(relay.close)
     relay.ready()
-    creator = Process(*client_args(relay, token, root / "unused"))
+    creator = Process(sender, *client_args(relay, token, root / "unused")[1:])
     stack.callback(creator.close)
     pair_id = creator.expect("Pair ID: ").split("Pair ID: ", 1)[1]
     code = creator.expect("Pair code: ").split("Pair code: ", 1)[1]
@@ -185,6 +186,23 @@ def exercise(client, sender, relay_binaries, root, stack):
         else:
             assert child.child.wait(timeout=10) != 0
     print("PASS configuration, TLS and authentication failures are visible in local status and logs")
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        port = listener.getsockname()[1]
+        state_path = root / "tls-interrupted"
+        child = start(*receive_args(state=state_path, url=f"wss://127.0.0.1:{port}/v1/ws"))
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(5)
+            assert connection.recv(1)
+        interrupted = wait_status("reconnecting", state=state_path)
+        assert "relay transport interrupted during TLS handshake" in interrupted["detail"]
+        child.child.terminate()
+        assert child.child.wait(timeout=10) == 0
+    print("PASS a TCP failure during TLS raises a reconnecting state")
 
 
 def main():

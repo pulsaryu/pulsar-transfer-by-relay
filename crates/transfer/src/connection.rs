@@ -24,7 +24,10 @@ use tokio_tungstenite::{
 };
 
 #[cfg(windows)]
-type TlsStream = tokio_native_tls::TlsStream<TcpStream>;
+mod win_socket;
+
+#[cfg(windows)]
+type TlsStream = tokio_native_tls::TlsStream<win_socket::Transport>;
 #[cfg(not(windows))]
 type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
 
@@ -91,8 +94,7 @@ impl Relay {
             connect_tls(&self.tls, tcp, self.address.ip()),
         )
         .await
-        .context("TLS handshake timed out")?
-        .context(VerifyTls)?;
+        .context("TLS handshake timed out")??;
 
         let mut request = self.uri.clone().into_client_request()?;
         let mut authorization =
@@ -196,12 +198,39 @@ fn tls_connector(ca_file: &Path) -> Result<TlsConnector> {
 
 #[cfg(not(windows))]
 async fn connect_tls(connector: &TlsConnector, stream: TcpStream, ip: IpAddr) -> Result<TlsStream> {
-    Ok(connector.connect(ip.into(), stream).await?)
+    use std::io::ErrorKind;
+
+    match connector.connect(ip.into(), stream).await {
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+            ) =>
+        {
+            Err(error).context("relay transport interrupted during TLS handshake")
+        }
+        result => result.context(VerifyTls),
+    }
 }
 
 #[cfg(windows)]
 async fn connect_tls(connector: &TlsConnector, stream: TcpStream, ip: IpAddr) -> Result<TlsStream> {
-    let tls = connector.connect(&ip.to_string(), stream).await?;
+    let (stream, interrupted) = win_socket::Transport::observe(stream);
+    let tls = match connector.connect(&ip.to_string(), stream).await {
+        Err(error) if interrupted.load(std::sync::atomic::Ordering::Relaxed) => {
+            return Err(error).context("relay transport interrupted during TLS handshake");
+        }
+        result => result.context(VerifyTls)?,
+    };
+    verify_ip(&tls, ip).context(VerifyTls)?;
+    Ok(tls)
+}
+
+#[cfg(windows)]
+fn verify_ip(tls: &TlsStream, ip: IpAddr) -> Result<()> {
     let der = tls
         .get_ref()
         .peer_certificate()?
@@ -211,5 +240,5 @@ async fn connect_tls(connector: &TlsConnector, stream: TcpStream, ip: IpAddr) ->
     webpki::EndEntityCert::try_from(&der)?
         .verify_is_valid_for_subject_name(&ip.into())
         .context("relay certificate does not have a matching IP SAN")?;
-    Ok(tls)
+    Ok(())
 }
