@@ -1,0 +1,30 @@
+[package]
+name = "pulsar-transfer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+pulsar-protocol.workspace = true
+rpassword = "7"
+rustls-pemfile.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio-tungstenite = "0.29"
+
+[target.'cfg(not(windows))'.dependencies]
+rustls.workspace = true
+tokio-rustls.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+native-tls = "0.2"
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
+tokio-native-tls = "0.3"

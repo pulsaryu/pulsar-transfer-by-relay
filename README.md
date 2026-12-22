@@ -1,5 +1,140 @@
-pulsar transfer by relay
-===
+# Pulsar 文件与文本中继
 
-transfer file or text by relay between two node.
+两端通过出站 WSS 连接同一台 Linux 中继。中继默认监听 TCP 443，提供 `GET /healthz` 和 `/v1/ws`，通过预置访问令牌授权接入。客户端用 `--ca-file` 提供私有 CA 根证书，验证服务端证书链、有效期和连接 IP。最低 TLS 版本为 1.2。
 
+## 构建
+
+Linux 使用稳定版 Rust 1.94.0。仓库的 `rust-toolchain.toml` 和 `Cargo.lock` 固定构建工具链与依赖。在 Ubuntu 24.04 x86-64 上运行以下命令。
+
+```sh
+sudo apt-get install build-essential cmake perl pkg-config openssl python3
+rustup toolchain install 1.94.0 --profile minimal --component clippy --component rustfmt
+cargo build --locked --release --workspace
+python3 tests/e2e.py target/release
+```
+
+产物为 `target/release/pulsar-relay` 和 `target/release/pulsar-transfer`。验收脚本需要 Python 3.11 或更新版本，并为 1 GiB 测试预留约 2 GiB 临时磁盘空间。
+
+在同一台 Linux 构建机上交叉构建 Windows Server 2012 R2 x64 客户端。
+
+```sh
+sudo apt-get install gcc-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64
+rustup toolchain install nightly-2026-03-03 --profile minimal --component rust-src
+
+CARGO_TARGET_X86_64_WIN7_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc-posix \
+RUSTFLAGS='-C target-feature=+crt-static' \
+cargo +nightly-2026-03-03 build --locked --release -Z build-std=std,panic_abort \
+  --target x86_64-win7-windows-gnu -p pulsar-transfer
+
+file target/x86_64-win7-windows-gnu/release/pulsar-transfer.exe
+x86_64-w64-mingw32-objdump -p target/x86_64-win7-windows-gnu/release/pulsar-transfer.exe
+```
+
+Windows 产物为 `target/x86_64-win7-windows-gnu/release/pulsar-transfer.exe`。该目标由 nightly 从标准库源码构建。Windows 通过系统 Schannel 建立 TLS，WebPKI 在发送 WebSocket 升级请求前校验 `iPAddress` SAN。使用 ECDSA P-256 服务证书可匹配 Server 2012 R2 的 TLS 1.2 ECDSA GCM 套件。构建时使用了 MinGW-w64 11.0.1、GCC 13.2.0 和 GNU binutils 2.41.90。 [Rust 目标说明](https://doc.rust-lang.org/rustc/platform-support/win7-windows-gnu.html) · [Cargo build-std](https://doc.rust-lang.org/cargo/reference/unstable.html#build-std) · [Microsoft Schannel 套件](https://learn.microsoft.com/en-us/windows/win32/secauthn/tls-cipher-suites-in-windows-8-1)
+
+## 为实际 IP 签发证书
+
+在受限的签发目录执行以下命令。将 `203.0.113.20` 换成客户端实际连接的 IP。客户端连接 IPv6 时，URL 中的 IPv6 地址加方括号，证书 SAN 中使用原始地址。
+
+```sh
+umask 077
+relay_ip=203.0.113.20
+
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+  -aes-256-cbc -out ca-key.pem
+openssl req -new -x509 -sha256 -days 3650 -key ca-key.pem -out ca.pem \
+  -subj '/CN=Pulsar Relay Private CA' \
+  -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+  -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+  -addext 'subjectKeyIdentifier=hash'
+
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out server-key.pem
+openssl req -new -key server-key.pem -out server.csr -subj '/CN=Pulsar Relay'
+printf '%s\n' 'basicConstraints=critical,CA:FALSE' \
+  'keyUsage=critical,digitalSignature' 'extendedKeyUsage=serverAuth' \
+  'subjectKeyIdentifier=hash' 'authorityKeyIdentifier=keyid' \
+  "subjectAltName=IP:$relay_ip" > server-ext.cnf
+openssl x509 -req -sha256 -days 90 -in server.csr -CA ca.pem -CAkey ca-key.pem \
+  -CAcreateserial -extfile server-ext.cnf -out server.pem
+openssl verify -purpose sslserver -CAfile ca.pem -verify_ip "$relay_ip" server.pem
+
+openssl rand -hex 32 > access-token
+```
+
+服务器使用 `server.pem`、`server-key.pem` 和 `access-token`。两端客户端使用 `ca.pem` 和同一访问令牌，通过受信渠道分发。离线保管 CA 私钥。根证书由客户端按进程加载。 [OpenSSL SAN 配置](https://docs.openssl.org/3.0/man5/x509v3_config/#subject-alternative-name)
+
+## Linux 部署与换证
+
+从仓库根目录准备服务账号并安装产物。示例假设当前目录下有上一步生成的服务证书、密钥和令牌。
+
+```sh
+getent passwd pulsar-relay >/dev/null || \
+  sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin pulsar-relay
+sudo install -m 0755 target/release/pulsar-relay /usr/local/bin/pulsar-relay
+sudo install -d -o root -g pulsar-relay -m 0750 /etc/pulsar-relay/tls-001
+sudo install -o root -g pulsar-relay -m 0640 server.pem server-key.pem /etc/pulsar-relay/tls-001/
+sudo install -o root -g pulsar-relay -m 0640 access-token /etc/pulsar-relay/access-token
+sudo ln -s tls-001 /etc/pulsar-relay/current
+sudo install -m 0644 deploy/pulsar-relay.service /etc/systemd/system/pulsar-relay.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now pulsar-relay
+
+curl --cacert ca.pem "https://$relay_ip/healthz"
+sudo journalctl -u pulsar-relay -n 50 --no-pager
+```
+
+systemd 创建权限为 0700 的 `/var/lib/pulsar-relay` 和 `/run/pulsar-relay`。配对记录保存在前者，管理套接字位于后者。上线时开放中继的入站 TCP 443。两端客户端只需要到中继的出站权限。需要 IPv6 监听时，在 unit 的 `serve` 命令中显式加上 `--listen '[::]:443'`。 [systemd 服务目录与权限](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
+
+同一 CA 下续签时，从生成服务私钥开始重复签发步骤，核对实际 IP 后安装到新目录，例如 `tls-002`。更新配置路径再重启。
+
+```sh
+sudo install -d -o root -g pulsar-relay -m 0750 /etc/pulsar-relay/tls-002
+sudo install -o root -g pulsar-relay -m 0640 server.pem server-key.pem /etc/pulsar-relay/tls-002/
+sudo ln -s tls-002 /etc/pulsar-relay/.current-next
+sudo mv -Tf /etc/pulsar-relay/.current-next /etc/pulsar-relay/current
+sudo systemctl restart pulsar-relay
+curl --cacert ca.pem "https://$relay_ip/healthz"
+```
+
+更换 CA 时，先向客户端分发同时包含新旧根证书的 PEM 文件，然后切换服务证书。确认两端可以重连后，用只包含新根证书的 PEM。每次中继重启都会中断在线会话，客户端用原配对信息重新加入。
+
+## 配对与传输
+
+首次连接由一端创建配对，记录客户端显示的配对 ID 和配对码，并通过受信渠道交给另一端。创建端同时占用一个在线名额。
+
+```sh
+pulsar-transfer create --relay wss://203.0.113.20/v1/ws --ca-file ca.pem
+pulsar-transfer join PAIR_ID --relay wss://203.0.113.20/v1/ws --ca-file ca.pem
+```
+
+Windows 使用同样的参数，在 PowerShell 中运行 `.\pulsar-transfer.exe`。访问令牌和配对码通过无回显提示输入。自动化可使用 `--token-file` 和 `join --code-file` 指向受限的凭据文件。
+
+- 输入一行 UTF-8 文本并回车。文本上限为 8 KiB。
+- 输入 `/send C:\Data\中文 文件.zip` 或 `/send "/home/me/中文 文件.zip"`。路径可以包含空格。
+- 入站文件默认放在 `./received`，可用 `--receive-dir` 指定。目标文件完成校验后发布，重名时依次尝试 `文件 (1).zip`、`文件 (2).zip`。
+- 退出用 `/quit`。掉线后用原 ID 和当前配对码执行 `join`。等待双方在线后手动重发未确认的文件。
+
+配对码可长期复用，同一配对最多两个在线连接。Linux 中继管理员可在本机刷新配对码。
+
+```sh
+sudo /usr/local/bin/pulsar-relay rotate-code PAIR_ID
+```
+
+命令通过受限的 Unix 套接字更新配对记录、关闭该配对的在线连接，并在管理终端显示新码。旧码立即失效，新码在中继重启后继续有效。非默认运行目录在启动和刷新时使用同一个 `--runtime-dir`。
+
+## 验收
+
+`tests/e2e.py` 用独立的临时证书和回环中继验证登录、证书错误、复用、刷新、重启、并发传输、写入失败、断线清理和 1 GiB SHA-256。
+
+在 Windows Server 2012 R2 x64 上复验时，将 EXE、`ca.pem` 和测试凭据放在本机工作目录。用由目标 IP 签发的证书启动测试中继。
+
+1. 运行 `.\pulsar-transfer.exe --version`，确认返回版本信息。
+2. 在 Linux 上运行 `create`，使用配对 ID 和码在 Windows 上运行 `join`。在两个终端分别发送一行中文。
+3. 双向发送空文件和带中文及空格的文件名。发送一个 1 GiB 文件，并用 PowerShell `Get-FileHash -Algorithm SHA256` 与 Linux `sha256sum` 对照。重发同名文件并核对两个文件。
+4. 以普通用户将 `--receive-dir` 指向已有普通文件，验证接收失败会反馈给发送端。传输中结束发送端，检查接收端清除了 `.pulsar-*.part`。
+5. 分别使用错误 CA、为其他 IP 签发的服务证书、已过期的服务证书连接。三个连接都应在 WSS 升级前失败。可以用 `openssl s_client -tls1_2 -cipher ECDHE-ECDSA-AES128-GCM-SHA256 -verify_ip "$relay_ip" -verify_return_error -CAfile ca.pem -connect "$relay_ip:443"` 核对 TLS 1.2 套件。
+6. 结束其中一端再用原码加入。用第三端尝试加入，然后刷新配对码并重启中继，验证连接退出、旧码失效和新码复用。
+
+## 传输协议
+
+WebSocket 文本帧为 JSON，对象的 `type` 标识消息。文件经过提议、接收端就绪、数据块、完整性检查和接收回执。二进制帧以 8 字节大端传输 ID 开头，每块携带最多 64 KiB 文件数据。每个方向允许一份文件，未确认数据窗口为 1 MiB。接收端写入同目录临时文件，校验大小和 SHA-256，落盘并发布后才发送回执。中继日志记录会话、故障和文件字节数。

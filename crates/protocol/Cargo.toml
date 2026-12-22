@@ -1,0 +1,9 @@
+[package]
+name = "pulsar-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
