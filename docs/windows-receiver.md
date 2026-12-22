@@ -16,7 +16,7 @@
 | 页面 | 设置 |
 | --- | --- |
 | 常规 | 选择准备好的接收账号，选中「不管用户是否登录都要运行」，清除「不存储密码」。使用账号密码注册任务。 |
-| 触发器 | 新建「启动时」。 |
+| 触发器 | 新建「启动时」。在高级设置中选「重复任务间隔」5 分钟，持续时间选「无限期」。 |
 | 操作 | 「启动程序」。程序填 `C:\ProgramData\Pulsar\bin\pulsar-transfer.exe`，「起始于」填 `C:\ProgramData\Pulsar\bin`。「添加参数」使用下方整行。 |
 | 条件 | 按运行环境关掉会阻止开机接收的空闲或电源约束。 |
 | 设置 | 允许按需运行。失败时每隔 1 分钟重新启动，尝试 3 次。取消「如果任务运行时间超过以下时间，停止任务」。任务已运行时选「不启动新实例」。 |
@@ -27,7 +27,7 @@
 receive 0123456789abcdef0123456789abcdef --relay wss://203.0.113.20/v1/ws --ca-file "C:\ProgramData\Pulsar\ca\relay-ca.pem" --token-file "C:\ProgramData\Pulsar\private\access-token" --code-file "C:\ProgramData\Pulsar\private\pair-code.txt" --receive-dir "C:\ProgramData\Pulsar\inbox" --state-dir "C:\ProgramData\Pulsar\state"
 ```
 
-保存后在任务列表右键选「运行」。检查任务状态为「正在运行」，并在 `state\receive.log` 查找 `relay_connected`。用「结束」停止当前进程，用「禁用」暂停后续开机启动。任务计划程序强制结束进程时，托盘会在心跳超过约 20 秒后显示离线，下一次启动会清理未完成的临时文件。在前台手动运行时，可按 Ctrl+C 正常停止并写入停止状态。 [Task Scheduler 登录类型](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type) · [失败重启设置](https://learn.microsoft.com/en-us/windows/win32/taskschd/tasksettings-restartinterval)
+保存后在任务列表右键选「运行」。检查任务状态为「正在运行」，并在 `state\receive.log` 查找 `relay_connected`。每次重复触发会启动已退出的接收程序，任务计划程序会跳过仍在运行的实例。停机时先「禁用」任务，再选「结束」停止当前进程。恢复时选「启用」，再选「运行」。任务计划程序强制结束进程时，托盘会在心跳超过约 20 秒后显示离线，下一次启动会清理未完成的临时文件。在前台手动运行时，可按 Ctrl+C 正常停止并写入停止状态。 [Task Scheduler 登录类型](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type) · [开机触发器的重复设置](https://learn.microsoft.com/en-us/windows/win32/taskschd/boottrigger) · [失败重启设置](https://learn.microsoft.com/en-us/windows/win32/taskschd/tasksettings-restartinterval)
 
 ## 打开或自动启动托盘
 
@@ -43,4 +43,4 @@ receive 0123456789abcdef0123456789abcdef --relay wss://203.0.113.20/v1/ws --ca-f
 
 1. 启动接收任务，确认托盘显示在线待收。关闭或退出托盘，从 Linux 连续使用 `send --text` 和 `send --file`。核对日志正文、文件 SHA-256 和发送端退出码 `0`。再打开托盘，确认最近收件可见。
 2. 在隔离环境内重启中继，观察重连状态和重新上线，继续使用原配对发送。传输中断开发送端，确认接收目录的 `.pulsar-incoming` 中的临时文件随之清理。
-3. 在任务计划程序中结束接收任务，确认托盘显示心跳过期。重新运行任务，确认用同一配对继续收件。
+3. 在任务计划程序中禁用并结束接收任务，确认托盘显示心跳过期。重新启用并运行任务，确认用同一配对继续收件。
