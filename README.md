@@ -107,7 +107,7 @@ pulsar-transfer create --relay wss://203.0.113.20/v1/ws --ca-file ca.pem
 pulsar-transfer join PAIR_ID --relay wss://203.0.113.20/v1/ws --ca-file ca.pem
 ```
 
-Windows 使用同样的参数，在 PowerShell 中运行 `.\pulsar-transfer.exe`。访问令牌和配对码通过无回显提示输入。自动化可使用 `--token-file` 和 `join --code-file` 指向受限的凭据文件。
+Windows 使用同样的参数，在 PowerShell 中运行 `.\pulsar-transfer.exe`。访问令牌和配对码通过无回显提示输入。交互命令也可使用 `--token-file` 和 `join --code-file` 指向受限的凭据文件。
 
 - 输入一行 UTF-8 文本并回车。文本上限为 8 KiB。
 - 输入 `/send C:\Data\中文 文件.zip` 或 `/send "/home/me/中文 文件.zip"`。路径可以包含空格。
@@ -122,9 +122,44 @@ sudo /usr/local/bin/pulsar-relay rotate-code PAIR_ID
 
 命令通过受限的 Unix 套接字更新配对记录、关闭该配对的在线连接，并在管理终端显示新码。旧码立即失效，新码在中继重启后继续有效。非默认运行目录在启动和刷新时使用同一个 `--runtime-dir`。
 
+### 脚本一次性发送
+
+`send` 加入已有配对，等待另一端以 `create` 或 `join` 在线，发送一次后关闭连接。每次选择 `--text` 或 `--file`。将令牌和当前配对码分别保存在受限的 ASCII 文件中，并提供 `--token-file` 和 `--code-file`。`send` 直接读取这些文件，无需终端输入。它兼容 Relay 0.1.0 和已有的交互接收端。
+
+Linux 示例。将 `relay` 和 `pair_id` 替换为实际值。
+
+```sh
+relay=wss://203.0.113.20/v1/ws
+pair_id=0123456789abcdef0123456789abcdef
+
+./pulsar-transfer send "$pair_id" --relay "$relay" --ca-file ./ca.pem \
+  --token-file ./access-token --code-file ./pair-code.txt --text '备份已完成'
+
+./pulsar-transfer send "$pair_id" --relay "$relay" --ca-file ./ca.pem \
+  --token-file ./access-token --code-file ./pair-code.txt --file './备份 文件.zip'
+```
+
+Windows Server 2012 R2 的 PowerShell 示例。
+
+```powershell
+$relay = 'wss://203.0.113.20/v1/ws'
+$pairId = '0123456789abcdef0123456789abcdef'
+
+.\pulsar-transfer.exe send $pairId --relay $relay --ca-file .\ca.pem `
+  --token-file .\access-token --code-file .\pair-code.txt --text '备份已完成'
+
+.\pulsar-transfer.exe send $pairId --relay $relay --ca-file .\ca.pem `
+  --token-file .\access-token --code-file .\pair-code.txt --file '.\备份 文件.zip'
+```
+
+- 文件退出码为 `0` 时，接收端已核对文件大小和 SHA-256，落盘发布文件并返回回执。收到回执后，客户端尝试完成 WebSocket 关闭握手。
+- 文本沿用 Relay 0.1.0 的转发语义。退出码为 `0` 时，整条文本已写给中继且 WebSocket 关闭握手已完成。对端实收以接收端输出为准。正文上限为 8 KiB UTF-8。
+- `--connect-timeout` 限制 TCP、TLS、WebSocket 升级和配对的总时间。`--peer-timeout` 限制加入后等待对端的时间。`--idle-timeout` 限制传输中等待下一次进展的时间，持续传输的文件可以超过该时长。三项均为正整数秒，默认各 30 秒。
+- 失败原因写入标准错误，退出码为非零。每次调用只尝试连接一次。脚本可用 Linux 的 `$?` 或 PowerShell 的 `$LASTEXITCODE` 读取退出码并决定是否重试。
+
 ## 验收
 
-`tests/e2e.py` 用独立的临时证书和回环中继验证登录、证书错误、复用、刷新、重启、并发传输、写入失败、断线清理和 1 GiB SHA-256。
+`tests/e2e.py` 用独立的临时证书和回环中继验证登录、证书错误、复用、刷新、重启、并发传输、写入失败、断线清理和 1 GiB SHA-256。它也用关闭的标准输入运行 `send`，核对交互接收端收到的正文、文件 SHA-256、回执后退出和失败退出码。用 `--compat-binaries` 指向存放旧版 Linux 中继和客户端的目录可复验互通。
 
 在 Windows Server 2012 R2 x64 上复验时，将 EXE、`ca.pem` 和测试凭据放在本机工作目录。用由目标 IP 签发的证书启动测试中继。
 
@@ -134,6 +169,7 @@ sudo /usr/local/bin/pulsar-relay rotate-code PAIR_ID
 4. 以普通用户将 `--receive-dir` 指向已有普通文件，验证接收失败会反馈给发送端。传输中结束发送端，检查接收端清除了 `.pulsar-*.part`。
 5. 分别使用错误 CA、为其他 IP 签发的服务证书、已过期的服务证书连接。三个连接都应在 WSS 升级前失败。可以用 `openssl s_client -tls1_2 -cipher ECDHE-ECDSA-AES128-GCM-SHA256 -verify_ip "$relay_ip" -verify_return_error -CAfile ca.pem -connect "$relay_ip:443"` 核对 TLS 1.2 套件。
 6. 结束其中一端再用原码加入。用第三端尝试加入，然后刷新配对码并重启中继，验证连接退出、旧码失效和新码复用。
+7. 保持 Linux 交互接收端在线，在 Windows 上执行 `send --text` 和 `send --file` 示例。核对 Linux 收到的正文和文件哈希、Windows 文件回执后的退出码。关闭 Linux 接收端并带 `--peer-timeout 2` 再次运行，核对错误和非零退出码。
 
 ## 传输协议
 

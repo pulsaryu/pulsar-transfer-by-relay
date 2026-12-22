@@ -76,6 +76,22 @@ impl Outgoing {
         self.ready && !self.finished && self.sent - self.confirmed + next <= CHUNK_WINDOW
     }
 
+    pub fn confirm_progress(&mut self, bytes: u64) -> Result<()> {
+        let expected = self.confirmed + next_chunk_size(self.size - self.confirmed) as u64;
+        if bytes != expected || bytes <= self.confirmed || bytes > self.sent {
+            bail!("invalid transfer progress from relay");
+        }
+        self.confirmed = bytes;
+        Ok(())
+    }
+
+    pub fn verify_receipt(&self) -> Result<()> {
+        if !self.finished || self.confirmed != self.size {
+            bail!("relay confirmed a file before transfer finished");
+        }
+        Ok(())
+    }
+
     pub async fn next_message(&mut self) -> Result<Message> {
         let len = next_chunk_size(self.size - self.sent);
         if len == 0 {

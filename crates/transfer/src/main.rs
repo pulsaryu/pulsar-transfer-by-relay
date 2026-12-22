@@ -1,5 +1,6 @@
 mod connection;
 mod files;
+mod send;
 
 use std::{
     fs,
@@ -14,8 +15,7 @@ use clap::{Args, Parser, Subcommand};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use pulsar_protocol::{
     Control, FileFailure, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, IO_TIMEOUT, PAIR_CODE_LEN, PAIR_ID_LEN,
-    SessionError, TEXT_LIMIT, decode_chunk, next_chunk_size, valid_file_name, valid_hex,
-    valid_token,
+    SessionError, TEXT_LIMIT, decode_chunk, valid_file_name, valid_hex, valid_token,
 };
 use tokio::{
     sync::mpsc,
@@ -46,16 +46,24 @@ enum Command {
         #[command(flatten)]
         connection: Connection,
     },
+    /// Join an existing pair, send one text or file, and exit.
+    Send(send::Options),
 }
 
 #[derive(Args)]
-struct Connection {
+struct Endpoint {
     /// Relay endpoint, such as wss://192.0.2.10/v1/ws.
     #[arg(long)]
     relay: String,
     /// PEM file containing the private CA root certificate.
     #[arg(long)]
     ca_file: PathBuf,
+}
+
+#[derive(Args)]
+struct Connection {
+    #[command(flatten)]
+    endpoint: Endpoint,
     /// Read the relay access token from a file instead of prompting.
     #[arg(long)]
     token_file: Option<PathBuf>,
@@ -72,22 +80,12 @@ async fn main() -> Result<()> {
             pair_id,
             code_file,
             connection,
-        } => {
-            if !valid_hex(&pair_id, PAIR_ID_LEN) {
-                bail!("invalid pair ID");
-            }
-            let code = read_secret(code_file.as_deref(), "Pairing code")?;
-            if !valid_hex(&code, PAIR_CODE_LEN) {
-                bail!("invalid pairing code format");
-            }
-            (connection, Control::Join { pair_id, code })
-        }
+        } => (connection, join_request(pair_id, code_file.as_deref())?),
+        Command::Send(options) => return send::run(options).await,
     };
-    let token = read_secret(connection.token_file.as_deref(), "Relay access token")?;
-    if !valid_token(&token) {
-        bail!("invalid access token format");
-    }
-    let mut socket = connection::connect(&connection.relay, &connection.ca_file, &token).await?;
+    let token = read_token(connection.token_file.as_deref())?;
+    let Endpoint { relay, ca_file } = connection.endpoint;
+    let mut socket = connection::connect(&relay, &ca_file, &token, None).await?;
     let peer_online = timeout(HANDSHAKE_TIMEOUT, pair(&mut socket, request))
         .await
         .context("pairing response timed out")??;
@@ -95,9 +93,29 @@ async fn main() -> Result<()> {
     run(socket, peer_online, connection.receive_dir).await
 }
 
+fn join_request(pair_id: String, code_file: Option<&Path>) -> Result<Control> {
+    if !valid_hex(&pair_id, PAIR_ID_LEN) {
+        bail!("invalid pair ID");
+    }
+    let code = read_secret(code_file, "Pairing code")?;
+    if !valid_hex(&code, PAIR_CODE_LEN) {
+        bail!("invalid pairing code format");
+    }
+    Ok(Control::Join { pair_id, code })
+}
+
+fn read_token(path: Option<&Path>) -> Result<String> {
+    let token = read_secret(path, "Relay access token")?;
+    if !valid_token(&token) {
+        bail!("invalid access token format");
+    }
+    Ok(token)
+}
+
 fn read_secret(path: Option<&Path>, label: &str) -> Result<String> {
     let value = match path {
-        Some(path) => fs::read_to_string(path).with_context(|| format!("read {label} file"))?,
+        Some(path) => fs::read_to_string(path)
+            .with_context(|| format!("read {label} file {}", path.display()))?,
         None => rpassword::prompt_password(format!("{label}: "))
             .with_context(|| format!("read {label}"))?,
     };
@@ -348,21 +366,14 @@ impl Session {
             }
             Control::Progress { id, bytes } => {
                 if let Some(file) = self.outgoing.as_mut().filter(|file| file.id == id) {
-                    let expected =
-                        file.confirmed + next_chunk_size(file.size - file.confirmed) as u64;
-                    if bytes != expected || bytes <= file.confirmed || bytes > file.sent {
-                        bail!("invalid transfer progress from relay");
-                    }
-                    file.confirmed = bytes;
+                    file.confirm_progress(bytes)?;
                 }
             }
             Control::Finish { id, sha256 } => self.receive_finish(id, &sha256).await?,
             Control::Receipt { id } => {
                 if self.outgoing.as_ref().is_some_and(|file| file.id == id) {
                     let file = self.outgoing.take().unwrap();
-                    if !file.finished || file.confirmed != file.size {
-                        bail!("relay confirmed a file before transfer finished");
-                    }
+                    file.verify_receipt()?;
                     println!("Send complete ({} bytes): {}", file.size, file.name);
                 }
             }

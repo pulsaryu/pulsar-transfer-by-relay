@@ -8,7 +8,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use pulsar_protocol::{HANDSHAKE_TIMEOUT, MESSAGE_LIMIT, PATH};
 use rustls_pemfile::certs;
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    net::TcpStream,
+    time::{Instant, timeout_at},
+};
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
     tungstenite::{
@@ -26,7 +29,13 @@ type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
 
 pub type Socket = WebSocketStream<TlsStream>;
 
-pub async fn connect(relay: &str, ca_file: &Path, token: &str) -> Result<Socket> {
+pub async fn connect(
+    relay: &str,
+    ca_file: &Path,
+    token: &str,
+    deadline: Option<Instant>,
+) -> Result<Socket> {
+    let phase_deadline = || deadline.unwrap_or_else(|| Instant::now() + HANDSHAKE_TIMEOUT);
     let uri: Uri = relay.parse().context("invalid relay address")?;
     if uri.scheme_str() != Some("wss")
         || uri.path_and_query().map(|path| path.as_str()) != Some(PATH)
@@ -53,12 +62,12 @@ pub async fn connect(relay: &str, ca_file: &Path, token: &str) -> Result<Socket>
         .parse()
         .context("relay address must use an IP literal")?;
     let address = SocketAddr::new(ip, port);
-    let tcp = timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(address))
+    let tcp = timeout_at(phase_deadline(), TcpStream::connect(address))
         .await
         .context("TCP connect timed out")?
         .with_context(|| format!("connect to {address}"))?;
     tcp.set_nodelay(true)?;
-    let tls = timeout(HANDSHAKE_TIMEOUT, connect_tls(tcp, ip, ca_file))
+    let tls = timeout_at(phase_deadline(), connect_tls(tcp, ip, ca_file))
         .await
         .context("TLS handshake timed out")?
         .context("verify relay TLS")?;
@@ -74,8 +83,8 @@ pub async fn connect(relay: &str, ca_file: &Path, token: &str) -> Result<Socket>
         .max_write_buffer_size(2 * MESSAGE_LIMIT)
         .max_message_size(Some(MESSAGE_LIMIT))
         .max_frame_size(Some(MESSAGE_LIMIT));
-    let (socket, _) = timeout(
-        HANDSHAKE_TIMEOUT,
+    let (socket, _) = timeout_at(
+        phase_deadline(),
         client_async_with_config(request, tls, Some(config)),
     )
     .await

@@ -8,6 +8,7 @@ import http.client
 from pathlib import Path
 import re
 import secrets
+import signal
 import socket
 import ssl
 import struct
@@ -97,9 +98,9 @@ authorityKeyIdentifier = keyid
 
 
 class Process:
-    def __init__(self, *command):
+    def __init__(self, *command, stdin=subprocess.PIPE):
         self.child = subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            command, stdin=stdin, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
         )
         self.lines = []
@@ -152,7 +153,8 @@ class Process:
             except subprocess.TimeoutExpired:
                 self.child.kill()
                 self.child.wait(timeout=5)
-        self.child.stdin.close()
+        if self.child.stdin is not None:
+            self.child.stdin.close()
         self.reader.join(timeout=5)
 
 
@@ -215,6 +217,7 @@ def client_args(relay, token, receive, pair=None, ca=None):
 def fail_client(args, text):
     result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=15)
     assert result.returncode != 0 and text in result.stderr, result.stderr
+    assert "Send complete" not in result.stdout and "Text sent through the relay" not in result.stdout
 
 
 def file_hash(path):
@@ -244,7 +247,99 @@ def wait_for_partial(directory):
     raise AssertionError("Transfer never created a temporary file")
 
 
-def exercise(binaries, directory, mib, cleanup):
+def exercise_send(binaries, relay, token, wrong_token, wrong_ca, directory,
+                  large, expected_hash, interrupted, manage):
+    receive = directory / "received"
+    receiver = manage(Process(*client_args(relay, token, receive)))
+    pair_id = receiver.expect("Pair ID: ").split("Pair ID: ", 1)[1]
+    code = receiver.expect("Pair code: ").split("Pair code: ", 1)[1]
+    code_file = secret_file(directory / "pair-code", code)
+    pair = pair_id, code_file
+    mark = relay.mark()
+    receiver.quit()
+    relay.expect("client disconnected", mark)
+
+    def send_args(*options, pairing=pair, access=token, ca=relay.ca, url=relay.url):
+        return [binaries / "pulsar-transfer", "send", pairing[0], "--relay", url,
+                "--ca-file", ca, "--token-file", access, "--code-file", pairing[1], *options]
+
+    body = "一次性正文 🛰\n第二行"
+    fail_client(send_args(), "required arguments were not provided")
+    fail_client(send_args("--text", body, "--file", large), "cannot be used with")
+    fail_client(send_args("--text", body, "--peer-timeout", "0"), "invalid value")
+    fail_client(send_args("--text", "界" * 2731), "text exceeds 8192 UTF-8 bytes")
+    fail_client(send_args("--file", directory / "missing.file"), "open source file")
+    for credential in ("--token-file", "--code-file"):
+        missing = send_args("--text", body)
+        index = missing.index(credential)
+        del missing[index:index + 2]
+        fail_client(missing, credential)
+    fail_client(send_args("--text", body, pairing=("bad-id", code_file)), "invalid pair ID")
+    fail_client(send_args("--text", body, pairing=(secrets.token_hex(16), code_file)), "invalid pair ID or pairing code")
+    wrong_code = secret_file(directory / "wrong-code", secrets.token_hex(32))
+    fail_client(send_args("--text", body, pairing=(pair_id, wrong_code)), "invalid pair ID or pairing code")
+    fail_client(send_args("--text", body, access=wrong_token), "HTTP 401")
+    fail_client(send_args("--text", body, ca=wrong_ca), "UnknownIssuer")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        url = f"wss://127.0.0.1:{listener.getsockname()[1]}/v1/ws"
+        fail_client(send_args("--text", body, "--connect-timeout", "1", url=url), "TLS handshake timed out")
+    fail_client(send_args("--text", body, "--peer-timeout", "1"), "timed out waiting for peer to join")
+    print("PASS send CLI validation, credentials, TLS, connect deadline, missing source and offline timeout", flush=True)
+
+    sender = manage(Process(*send_args("--text", body), stdin=subprocess.DEVNULL))
+    sender.expect("Peer offline.")
+    receiver = manage(Process(*client_args(relay, token, receive, pair)))
+    receiver.expect("Peer online.")
+    receiver.expect("Peer: 一次性正文 🛰\\n第二行")
+    sender.expect("Text sent through the relay.")
+    assert sender.child.wait(timeout=10) == 0
+    receiver.expect("Peer offline.")
+    assert [line for line in receiver.lines if line.startswith("Peer: ")] == ["Peer: 一次性正文 🛰\\n第二行"]
+    print("PASS send waits for peer, delivers exactly one UTF-8 text body and closes", flush=True)
+
+    empty = directory / "空 文件.txt"
+    empty.touch()
+    for source, size in ((empty, 0), (large, large.stat().st_size)):
+        mark = relay.mark()
+        peer_mark = receiver.mark()
+        sender = manage(Process(*send_args("--file", source), stdin=subprocess.DEVNULL))
+        sender.expect(f"Send complete ({size} bytes): {source.name}", seconds=180)
+        assert sender.child.wait(timeout=10) == 0
+        relay.expect("file receipt confirmed", mark)
+        receiver.expect("Peer offline.", peer_mark)
+    assert (receive / empty.name).read_bytes() == b""
+    assert file_hash(receive / large.name) == expected_hash
+    assert sorted(path.name for path in receive.iterdir()) == sorted([empty.name, large.name])
+    print(f"PASS send waits for receipt and exits, empty and {large.stat().st_size} byte file verified by receiver hash", flush=True)
+
+    peer_mark = receiver.mark()
+    receiver.child.send_signal(signal.SIGSTOP)
+    try:
+        fail_client(send_args("--file", large, "--idle-timeout", "1"), "timed out waiting for the receiver to accept the file")
+    finally:
+        receiver.child.send_signal(signal.SIGCONT)
+    receiver.expect("Peer offline.", peer_mark)
+    assert not list(receive.glob(".pulsar-*.part"))
+    sender = manage(Process(*send_args("--file", interrupted), stdin=subprocess.DEVNULL))
+    wait_for_partial(receive)
+    receiver.close()
+    sender.expect("file send failed before receipt")
+    sender.expect("peer disconnected")
+    assert sender.child.wait(timeout=10) != 0
+    assert not any("Send complete" in line for line in sender.lines)
+
+    unusable_dir = directory / "ordinary-file"
+    unusable_dir.touch()
+    receiver = manage(Process(*client_args(relay, token, unusable_dir, pair)))
+    receiver.expect("Peer offline.")
+    fail_client(send_args("--file", empty), "receiver could not write or publish the file")
+    receiver.quit()
+    print("PASS send exits nonzero on receiver stall, rejection and disconnect before receipt", flush=True)
+
+
+def exercise(binaries, directory, mib, cleanup, compat_binaries=None):
     ca, wrong_ca, key = make_certificates(directory)
     access_token = secrets.token_hex(32)
     token = secret_file(directory / "token", access_token)
@@ -331,6 +426,7 @@ def exercise(binaries, directory, mib, cleanup):
     peaks = (peak_rss(relay), peak_rss(a), peak_rss(b))
     assert all(value < 96 * 1024 for value in peaks), peaks
     print(f"PASS {mib} MiB SHA-256 {expected_hash}. Peak RSS KiB relay/sender/receiver {peaks}", flush=True)
+    (recv_b / large.name).unlink()
 
     mark = a.mark()
     b.quit()
@@ -411,17 +507,25 @@ def exercise(binaries, directory, mib, cleanup):
     for private in (access_token, old_code, new_code, "你好，来自甲端", empty.name, large.name):
         assert private not in logs, "Relay log leaked credentials or content"
     print("PASS restart and code reuse, rotation disconnects both and cleans active receive, old code rejected immediately and after restart, new code persists, relay logs exclude credentials and content", flush=True)
+    send_dir = directory / "one-shot"
+    send_dir.mkdir()
+    if compat_binaries is not None:
+        relay = manage(Relay(compat_binaries, send_dir, key, token, ca, fixture=directory))
+        relay.ready()
+    exercise_send(binaries, relay, token, wrong_token, wrong_ca, send_dir, large, expected_hash, interrupted, manage)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", type=Path, help="Directory containing both Linux binaries")
     parser.add_argument("--mib", type=int, default=1024, help="Large-file fixture size (default 1024 MiB)")
+    parser.add_argument("--compat-binaries", type=Path, help="Directory for the earlier relay and receiving client used by the send tests")
     args = parser.parse_args()
     if args.mib < 1:
         parser.error("--mib must be positive")
+    compat_binaries = args.compat_binaries.resolve() if args.compat_binaries else None
     with tempfile.TemporaryDirectory(prefix="pulsar-e2e-") as directory, contextlib.ExitStack() as cleanup:
-        exercise(args.binaries.resolve(), Path(directory), args.mib, cleanup)
+        exercise(args.binaries.resolve(), Path(directory), args.mib, cleanup, compat_binaries)
 
 
 if __name__ == "__main__":
