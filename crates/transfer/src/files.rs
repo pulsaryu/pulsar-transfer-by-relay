@@ -150,6 +150,10 @@ impl Incoming {
         next_chunk_size(self.size - self.received)
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub async fn append(&mut self, data: &[u8]) -> Result<()> {
         self.file
             .write_all(data)

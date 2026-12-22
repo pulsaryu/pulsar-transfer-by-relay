@@ -850,6 +850,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "rustls-webpki",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
@@ -857,6 +858,7 @@ dependencies = [
  "tokio-native-tls",
  "tokio-rustls",
  "tokio-tungstenite",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

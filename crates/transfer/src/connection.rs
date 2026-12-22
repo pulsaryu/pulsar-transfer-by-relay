@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     fs::File,
     io::BufReader,
     net::{IpAddr, SocketAddr},
@@ -17,7 +18,7 @@ use tokio_tungstenite::{
     tungstenite::{
         Error,
         client::IntoClientRequest,
-        http::{HeaderValue, Uri, header::AUTHORIZATION},
+        http::{HeaderValue, StatusCode, Uri, header::AUTHORIZATION},
         protocol::WebSocketConfig,
     },
 };
@@ -27,7 +28,34 @@ type TlsStream = tokio_native_tls::TlsStream<TcpStream>;
 #[cfg(not(windows))]
 type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
 
+#[cfg(windows)]
+type TlsConnector = tokio_native_tls::TlsConnector;
+#[cfg(not(windows))]
+type TlsConnector = tokio_rustls::TlsConnector;
+
 pub type Socket = WebSocketStream<TlsStream>;
+
+#[derive(Debug)]
+pub struct UpgradeRejected(pub StatusCode);
+
+impl fmt::Display for UpgradeRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "relay rejected WebSocket upgrade (HTTP {})", self.0)
+    }
+}
+
+impl std::error::Error for UpgradeRejected {}
+
+#[derive(Debug)]
+pub struct VerifyTls;
+
+impl fmt::Display for VerifyTls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("verify relay TLS")
+    }
+}
+
+impl std::error::Error for VerifyTls {}
 
 pub async fn connect(
     relay: &str,
@@ -35,7 +63,63 @@ pub async fn connect(
     token: &str,
     deadline: Option<Instant>,
 ) -> Result<Socket> {
-    let phase_deadline = || deadline.unwrap_or_else(|| Instant::now() + HANDSHAKE_TIMEOUT);
+    Relay::new(relay, ca_file)?.connect(token, deadline).await
+}
+
+pub struct Relay {
+    uri: Uri,
+    address: SocketAddr,
+    tls: TlsConnector,
+}
+
+impl Relay {
+    pub fn new(relay: &str, ca_file: &Path) -> Result<Self> {
+        let (uri, address) = parse_address(relay)?;
+        let tls = tls_connector(ca_file).context("load relay CA file")?;
+        Ok(Self { uri, address, tls })
+    }
+
+    pub async fn connect(&self, token: &str, deadline: Option<Instant>) -> Result<Socket> {
+        let phase_deadline = || deadline.unwrap_or_else(|| Instant::now() + HANDSHAKE_TIMEOUT);
+        let tcp = timeout_at(phase_deadline(), TcpStream::connect(self.address))
+            .await
+            .context("TCP connect timed out")?
+            .with_context(|| format!("connect to {}", self.address))?;
+        tcp.set_nodelay(true)?;
+        let tls = timeout_at(
+            phase_deadline(),
+            connect_tls(&self.tls, tcp, self.address.ip()),
+        )
+        .await
+        .context("TLS handshake timed out")?
+        .context(VerifyTls)?;
+
+        let mut request = self.uri.clone().into_client_request()?;
+        let mut authorization =
+            HeaderValue::from_str(&format!("Bearer {token}")).context("invalid access token")?;
+        authorization.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, authorization);
+        let config = WebSocketConfig::default()
+            .read_buffer_size(16 * 1024)
+            .write_buffer_size(0)
+            .max_write_buffer_size(2 * MESSAGE_LIMIT)
+            .max_message_size(Some(MESSAGE_LIMIT))
+            .max_frame_size(Some(MESSAGE_LIMIT));
+        let (socket, _) = timeout_at(
+            phase_deadline(),
+            client_async_with_config(request, tls, Some(config)),
+        )
+        .await
+        .context("WebSocket upgrade timed out")?
+        .map_err(|error| match error {
+            Error::Http(response) => UpgradeRejected(response.status()).into(),
+            _ => anyhow::anyhow!("WebSocket upgrade failed: {error}"),
+        })?;
+        Ok(socket)
+    }
+}
+
+fn parse_address(relay: &str) -> Result<(Uri, SocketAddr)> {
     let uri: Uri = relay.parse().context("invalid relay address")?;
     if uri.scheme_str() != Some("wss")
         || uri.path_and_query().map(|path| path.as_str()) != Some(PATH)
@@ -61,42 +145,7 @@ pub async fn connect(
     let ip: IpAddr = host
         .parse()
         .context("relay address must use an IP literal")?;
-    let address = SocketAddr::new(ip, port);
-    let tcp = timeout_at(phase_deadline(), TcpStream::connect(address))
-        .await
-        .context("TCP connect timed out")?
-        .with_context(|| format!("connect to {address}"))?;
-    tcp.set_nodelay(true)?;
-    let tls = timeout_at(phase_deadline(), connect_tls(tcp, ip, ca_file))
-        .await
-        .context("TLS handshake timed out")?
-        .context("verify relay TLS")?;
-
-    let mut request = uri.into_client_request()?;
-    let mut authorization =
-        HeaderValue::from_str(&format!("Bearer {token}")).context("invalid access token")?;
-    authorization.set_sensitive(true);
-    request.headers_mut().insert(AUTHORIZATION, authorization);
-    let config = WebSocketConfig::default()
-        .read_buffer_size(16 * 1024)
-        .write_buffer_size(0)
-        .max_write_buffer_size(2 * MESSAGE_LIMIT)
-        .max_message_size(Some(MESSAGE_LIMIT))
-        .max_frame_size(Some(MESSAGE_LIMIT));
-    let (socket, _) = timeout_at(
-        phase_deadline(),
-        client_async_with_config(request, tls, Some(config)),
-    )
-    .await
-    .context("WebSocket upgrade timed out")?
-    .map_err(|error| match error {
-        Error::Http(response) => anyhow::anyhow!(
-            "relay rejected WebSocket upgrade (HTTP {})",
-            response.status()
-        ),
-        _ => anyhow::anyhow!("WebSocket upgrade failed: {error}"),
-    })?;
-    Ok(socket)
+    Ok((uri, SocketAddr::new(ip, port)))
 }
 
 fn ca_file_reader(path: &Path) -> Result<BufReader<File>> {
@@ -104,7 +153,7 @@ fn ca_file_reader(path: &Path) -> Result<BufReader<File>> {
 }
 
 #[cfg(not(windows))]
-async fn connect_tls(stream: TcpStream, ip: IpAddr, ca_file: &Path) -> Result<TlsStream> {
+fn tls_connector(ca_file: &Path) -> Result<TlsConnector> {
     use std::sync::Arc;
 
     let mut input = ca_file_reader(ca_file)?;
@@ -121,12 +170,11 @@ async fn connect_tls(stream: TcpStream, ip: IpAddr, ca_file: &Path) -> Result<Tl
     .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    Ok(connector.connect(ip.into(), stream).await?)
+    Ok(TlsConnector::from(Arc::new(config)))
 }
 
 #[cfg(windows)]
-async fn connect_tls(stream: TcpStream, ip: IpAddr, ca_file: &Path) -> Result<TlsStream> {
+fn tls_connector(ca_file: &Path) -> Result<TlsConnector> {
     let mut input = ca_file_reader(ca_file)?;
     let roots = certs(&mut input).collect::<std::io::Result<Vec<_>>>()?;
     if roots.is_empty() {
@@ -143,7 +191,16 @@ async fn connect_tls(stream: TcpStream, ip: IpAddr, ca_file: &Path) -> Result<Tl
     for root in roots {
         builder.add_root_certificate(native_tls::Certificate::from_der(root.as_ref())?);
     }
-    let connector = tokio_native_tls::TlsConnector::from(builder.build()?);
+    Ok(TlsConnector::from(builder.build()?))
+}
+
+#[cfg(not(windows))]
+async fn connect_tls(connector: &TlsConnector, stream: TcpStream, ip: IpAddr) -> Result<TlsStream> {
+    Ok(connector.connect(ip.into(), stream).await?)
+}
+
+#[cfg(windows)]
+async fn connect_tls(connector: &TlsConnector, stream: TcpStream, ip: IpAddr) -> Result<TlsStream> {
     let tls = connector.connect(&ip.to_string(), stream).await?;
     let der = tls
         .get_ref()

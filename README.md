@@ -24,13 +24,14 @@ rustup toolchain install nightly-2026-03-03 --profile minimal --component rust-s
 CARGO_TARGET_X86_64_WIN7_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc-posix \
 RUSTFLAGS='-C target-feature=+crt-static' \
 cargo +nightly-2026-03-03 build --locked --release -Z build-std=std,panic_abort \
-  --target x86_64-win7-windows-gnu -p pulsar-transfer
+  --target x86_64-win7-windows-gnu -p pulsar-transfer --bins
 
-file target/x86_64-win7-windows-gnu/release/pulsar-transfer.exe
+file target/x86_64-win7-windows-gnu/release/pulsar-{transfer,tray}.exe
 x86_64-w64-mingw32-objdump -p target/x86_64-win7-windows-gnu/release/pulsar-transfer.exe
+x86_64-w64-mingw32-objdump -p target/x86_64-win7-windows-gnu/release/pulsar-tray.exe
 ```
 
-Windows 产物为 `target/x86_64-win7-windows-gnu/release/pulsar-transfer.exe`。该目标由 nightly 从标准库源码构建。Windows 通过系统 Schannel 建立 TLS，WebPKI 在发送 WebSocket 升级请求前校验 `iPAddress` SAN。使用 ECDSA P-256 服务证书可匹配 Server 2012 R2 的 TLS 1.2 ECDSA GCM 套件。构建时使用了 MinGW-w64 11.0.1、GCC 13.2.0 和 GNU binutils 2.41.90。 [Rust 目标说明](https://doc.rust-lang.org/rustc/platform-support/win7-windows-gnu.html) · [Cargo build-std](https://doc.rust-lang.org/cargo/reference/unstable.html#build-std) · [Microsoft Schannel 套件](https://learn.microsoft.com/en-us/windows/win32/secauthn/tls-cipher-suites-in-windows-8-1)
+Windows 客户端和托盘分别是 `target/x86_64-win7-windows-gnu/release/pulsar-transfer.exe` 和 `pulsar-tray.exe`。该目标由 nightly 从标准库源码构建。Windows 通过系统 Schannel 建立 TLS，WebPKI 在发送 WebSocket 升级请求前校验 `iPAddress` SAN。使用 ECDSA P-256 服务证书可匹配 Server 2012 R2 的 TLS 1.2 ECDSA GCM 套件。构建时使用了 MinGW-w64 11.0.1、GCC 13.2.0 和 GNU binutils 2.41.90。 [Rust 目标说明](https://doc.rust-lang.org/rustc/platform-support/win7-windows-gnu.html) · [Cargo build-std](https://doc.rust-lang.org/cargo/reference/unstable.html#build-std) · [Microsoft Schannel 套件](https://learn.microsoft.com/en-us/windows/win32/secauthn/tls-cipher-suites-in-windows-8-1)
 
 ## 为实际 IP 签发证书
 
@@ -124,7 +125,7 @@ sudo /usr/local/bin/pulsar-relay rotate-code PAIR_ID
 
 ### 脚本一次性发送
 
-`send` 加入已有配对，等待另一端以 `create` 或 `join` 在线，发送一次后关闭连接。每次选择 `--text` 或 `--file`。将令牌和当前配对码分别保存在受限的 ASCII 文件中，并提供 `--token-file` 和 `--code-file`。`send` 直接读取这些文件，无需终端输入。它兼容 Relay 0.1.0 和已有的交互接收端。
+`send` 加入已有配对，等待另一端以 `create`、`join` 或 `receive` 在线，发送一次后关闭连接。每次选择 `--text` 或 `--file`。将令牌和当前配对码分别保存在受限的 ASCII 文件中，并提供 `--token-file` 和 `--code-file`。`send` 直接读取这些文件，无需终端输入。它兼容 Relay 0.1.0 和已有的交互接收端。
 
 Linux 示例。将 `relay` 和 `pair_id` 替换为实际值。
 
@@ -153,13 +154,36 @@ $pairId = '0123456789abcdef0123456789abcdef'
 ```
 
 - 文件退出码为 `0` 时，接收端已核对文件大小和 SHA-256，落盘发布文件并返回回执。收到回执后，客户端尝试完成 WebSocket 关闭握手。
-- 文本沿用 Relay 0.1.0 的转发语义。退出码为 `0` 时，整条文本已写给中继且 WebSocket 关闭握手已完成。对端实收以接收端输出为准。正文上限为 8 KiB UTF-8。
+- 文本沿用 Relay 0.1.0 的转发语义。退出码为 `0` 时，整条文本已写给中继且 WebSocket 关闭握手已完成。对端实收可在交互输出或后台接收日志中核对。正文上限为 8 KiB UTF-8。
 - `--connect-timeout` 限制 TCP、TLS、WebSocket 升级和配对的总时间。`--peer-timeout` 限制加入后等待对端的时间。`--idle-timeout` 限制传输中等待下一次进展的时间，持续传输的文件可以超过该时长。三项均为正整数秒，默认各 30 秒。
 - 失败原因写入标准错误，退出码为非零。每次调用只尝试连接一次。脚本可用 Linux 的 `$?` 或 PowerShell 的 `$LASTEXITCODE` 读取退出码并决定是否重试。
+
+### 后台接收
+
+`receive` 加入已有配对，由操作系统或进程管理器独立运行。它直接读取凭据文件，无需标准输入。一次性发送端退出后，接收端继续在线等候下一次发送。首次配对时保存公开的配对 ID 和保密的配对码，然后退出初次创建配对的交互客户端以释放在线名额。
+
+Linux 示例。凭据文件由接收账号持有，权限为 `0600`。
+
+```sh
+./pulsar-transfer receive 0123456789abcdef0123456789abcdef \
+  --relay wss://203.0.113.20/v1/ws --ca-file /etc/pulsar/relay-ca.pem \
+  --token-file /etc/pulsar/private/access-token \
+  --code-file /etc/pulsar/private/pair-code.txt \
+  --receive-dir /var/lib/pulsar/inbox --state-dir /var/lib/pulsar/state
+```
+
+接收进程使用原配对码按 1、2、4、8、16、30 秒的退避节奏重连，最长等待 30 秒后再次尝试。证书校验或 TLS 握手失败时保留故障状态和错误详情，继续退避。配置、身份验证或配对码有误时记录故障并以非零状态退出。修正配置或更新凭据后重新启动接收进程。已中断的文件需要发送端重发。
+
+- `--receive-dir` 默认是 `./received`。完整文件通过大小和 SHA-256 校验并落盘后发布，再返回回执。接收中的文件位于接收目录下的 `.pulsar-incoming`，断线或取消时清理。进程被强制结束时，下次启动会清理中断留下的临时文件。
+- `--state-dir` 在 Linux 默认是 `./pulsar-state`，在 Windows 默认是 `%ProgramData%\Pulsar\state`。使用专用本机目录，同一个状态目录只运行一个接收进程。
+- `receive.log` 以 UTF-8 JSON Lines 保存收件、错误、连接事件以及实收文本。字段 `at` 是 Unix 秒。Linux 可用 `tail -f /var/lib/pulsar/state/receive.log` 查看。状态快照 `status.json` 记录心跳、当前进度与最近八笔收件，空闲时约每 5 秒更新，接收文件时至多每秒刷新一次。限制日志目录的读取权限，文本正文保存在其中。
+- 在 Linux 用 Ctrl+C 或 SIGTERM 正常停止。Windows 在任务计划程序中独立启动和停止接收任务。托盘可在登录后随时打开和退出。 [Windows 便携版安装与操作](docs/windows-receiver.md)
 
 ## 验收
 
 `tests/e2e.py` 用独立的临时证书和回环中继验证登录、证书错误、复用、刷新、重启、并发传输、写入失败、断线清理和 1 GiB SHA-256。它也用关闭的标准输入运行 `send`，核对交互接收端收到的正文、文件 SHA-256、回执后退出和失败退出码。用 `--compat-binaries` 指向存放旧版 Linux 中继和客户端的目录可复验互通。
+
+`python3 tests/receive_e2e.py target/release` 验证无人值守接收、连续发送、断线重连、临时文件清理和故障状态。可用 `--relay` 指定旧中继所在目录，用 `--sender` 指定旧版一次性发送客户端的可执行文件。
 
 在 Windows Server 2012 R2 x64 上复验时，将 EXE、`ca.pem` 和测试凭据放在本机工作目录。用由目标 IP 签发的证书启动测试中继。
 

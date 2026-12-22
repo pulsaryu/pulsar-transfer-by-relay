@@ -1,9 +1,10 @@
 mod connection;
 mod files;
+mod receive;
 mod send;
 
 use std::{
-    fs,
+    fmt, fs,
     io::{self, BufRead},
     path::{Path, PathBuf},
     thread,
@@ -25,6 +26,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use connection::Socket;
 use files::{Incoming, Outgoing};
+use receive::Monitor;
 
 #[derive(Parser)]
 #[command(version, about = "Send text and files through a Pulsar relay")]
@@ -48,6 +50,8 @@ enum Command {
     },
     /// Join an existing pair, send one text or file, and exit.
     Send(send::Options),
+    /// Keep receiving texts and files for an existing pair without terminal input.
+    Receive(receive::Options),
 }
 
 #[derive(Args)]
@@ -82,6 +86,7 @@ async fn main() -> Result<()> {
             connection,
         } => (connection, join_request(pair_id, code_file.as_deref())?),
         Command::Send(options) => return send::run(options).await,
+        Command::Receive(options) => return receive::run(options).await,
     };
     let token = read_token(connection.token_file.as_deref())?;
     let Endpoint { relay, ca_file } = connection.endpoint;
@@ -90,7 +95,20 @@ async fn main() -> Result<()> {
         .await
         .context("pairing response timed out")??;
     println!("Enter a line of text, /send <file path>, or /quit.");
-    run(socket, peer_online, connection.receive_dir).await
+    let result = run_session(
+        socket,
+        peer_online,
+        &connection.receive_dir,
+        Some(read_commands()?),
+        None,
+    )
+    .await;
+    if result.is_err() {
+        eprintln!(
+            "Relay disconnected. Use join with the pair ID and current code, then resend manually."
+        );
+    }
+    result
 }
 
 fn join_request(pair_id: String, code_file: Option<&Path>) -> Result<Control> {
@@ -127,23 +145,51 @@ fn control_message(control: &Control) -> Result<Message> {
 }
 
 async fn pair(socket: &mut Socket, request: Control) -> Result<bool> {
-    socket.send(control_message(&request)?).await?;
+    let paired = request_pair(socket, &request).await?;
+    println!("Pair ID: {}", paired.pair_id);
+    if let Some(code) = paired.code {
+        println!("Pair code: {code}");
+    }
+    print_presence(paired.peer_online);
+    Ok(paired.peer_online)
+}
+
+struct Paired {
+    pair_id: String,
+    code: Option<String>,
+    peer_online: bool,
+}
+
+#[derive(Debug)]
+struct RelayDeclined(SessionError);
+
+impl fmt::Display for RelayDeclined {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for RelayDeclined {}
+
+async fn request_pair(socket: &mut Socket, request: &Control) -> Result<Paired> {
+    socket.send(control_message(request)?).await?;
     while let Some(message) = socket.next().await {
         match message? {
-            Message::Text(json) => match serde_json::from_str(json.as_str())? {
+            Message::Text(json) => match parse_control(json.as_str())? {
                 Control::Paired {
                     pair_id,
                     code,
                     peer_online,
                 } => {
-                    println!("Pair ID: {pair_id}");
-                    if let Some(code) = code {
-                        println!("Pair code: {code}");
-                    }
-                    print_presence(peer_online);
-                    return Ok(peer_online);
+                    return Ok(Paired {
+                        pair_id,
+                        code,
+                        peer_online,
+                    });
                 }
-                Control::Error { reason } => bail!("pairing declined: {reason}"),
+                Control::Error { reason } => {
+                    return Err(RelayDeclined(reason)).context("pairing declined");
+                }
                 _ => bail!("unexpected pairing response"),
             },
             Message::Ping(data) => socket.send(Message::Pong(data)).await?,
@@ -154,35 +200,41 @@ async fn pair(socket: &mut Socket, request: Control) -> Result<bool> {
     bail!("relay closed the connection during pairing")
 }
 
-async fn run(socket: Socket, peer_online: bool, receive_dir: PathBuf) -> Result<()> {
+fn parse_control(json: &str) -> Result<Control> {
+    serde_json::from_str(json).map_err(|_| anyhow::anyhow!("invalid relay control message"))
+}
+
+async fn run_session(
+    socket: Socket,
+    peer_online: bool,
+    receive_dir: &Path,
+    mut commands: Option<mpsc::Receiver<String>>,
+    monitor: Option<&Monitor>,
+) -> Result<()> {
     let (mut writer, mut reader) = socket.split();
     let (outbound, mut pending) = mpsc::channel(8);
-    let mut commands = read_commands()?;
     let mut session = Session {
         peer_online,
         receive_dir,
+        monitor,
         outbound,
         incoming: None,
         outgoing: None,
     };
 
+    let interactive = commands.is_some();
     let result = tokio::select! {
-        result = session.run(&mut reader, &mut commands) => result,
+        result = session.run(&mut reader, commands.as_mut()) => result,
         result = write_frames(&mut writer, &mut pending) => result,
-        result = tokio::signal::ctrl_c() => result.context("listen for interrupt"),
+        result = tokio::signal::ctrl_c(), if interactive => result.context("listen for interrupt"),
     };
-    session.stop_transfers(if result.is_ok() {
+    let cleanup = session.stop_transfers(if result.is_ok() {
         "session ended"
     } else {
         "relay disconnected"
     });
     let _ = timeout(Duration::from_secs(2), writer.send(Message::Close(None))).await;
-    if result.is_err() {
-        eprintln!(
-            "Relay disconnected. Use join with the pair ID and current code, then resend manually."
-        );
-    }
-    result
+    result.and(cleanup)
 }
 
 fn read_commands() -> io::Result<mpsc::Receiver<String>> {
@@ -228,19 +280,20 @@ async fn write_frames(
     Ok(())
 }
 
-struct Session {
+struct Session<'a> {
     peer_online: bool,
-    receive_dir: PathBuf,
+    receive_dir: &'a Path,
+    monitor: Option<&'a Monitor>,
     outbound: mpsc::Sender<Message>,
     incoming: Option<Incoming>,
     outgoing: Option<Outgoing>,
 }
 
-impl Session {
+impl Session<'_> {
     async fn run(
         &mut self,
         reader: &mut (impl Stream<Item = Result<Message, WsError>> + Unpin),
-        commands: &mut mpsc::Receiver<String>,
+        mut commands: Option<&mut mpsc::Receiver<String>>,
     ) -> Result<()> {
         let outbound = self.outbound.clone();
         let mut last_seen = Instant::now();
@@ -251,7 +304,7 @@ impl Session {
                     self.handle_message(message).await?;
                     last_seen = Instant::now();
                 }
-                line = commands.recv() => match line {
+                line = async { commands.as_mut().expect("interactive session").recv().await }, if commands.is_some() => match line {
                     Some(line) if line != "/quit" => self.input(line).await?,
                     _ => return Ok(()),
                 },
@@ -263,7 +316,7 @@ impl Session {
         }
     }
 
-    fn stop_transfers(&mut self, reason: &str) {
+    fn stop_transfers(&mut self, reason: &str) -> Result<()> {
         if let Some(file) = self.outgoing.take() {
             eprintln!(
                 "Send stopped after {} bytes: {reason}. Resend manually.",
@@ -271,8 +324,14 @@ impl Session {
             );
         }
         if let Some(file) = self.incoming.take() {
-            eprintln!("Receive stopped after {} bytes: {reason}.", file.received);
+            let received = file.received;
+            drop(file);
+            self.receive_error(
+                &format!("Receive stopped after {received} bytes: {reason}."),
+                true,
+            )?;
         }
+        Ok(())
     }
 
     async fn send(&self, control: Control) -> Result<()> {
@@ -332,9 +391,7 @@ impl Session {
 
     async fn handle_message(&mut self, message: Message) -> Result<()> {
         let control = match message {
-            Message::Text(json) => {
-                serde_json::from_str(json.as_str()).context("invalid relay control message")?
-            }
+            Message::Text(json) => parse_control(json.as_str())?,
             Message::Binary(chunk) => return self.receive_chunk(&chunk).await,
             Message::Close(_) => bail!("relay closed the connection"),
             Message::Ping(data) => {
@@ -351,12 +408,20 @@ impl Session {
             Control::Presence { online } => {
                 self.peer_online = online;
                 if !online {
-                    self.stop_transfers("peer disconnected");
+                    self.stop_transfers("peer disconnected")?;
                 }
-                print_presence(online);
+                if let Some(monitor) = self.monitor {
+                    monitor.presence(online)?;
+                } else {
+                    print_presence(online);
+                }
             }
             Control::Text { text } => {
-                println!("Peer: {}", display_text(&text));
+                if let Some(monitor) = self.monitor {
+                    monitor.text(&text)?;
+                } else {
+                    println!("Peer: {}", display_text(&text));
+                }
             }
             Control::Offer { id, name, size } => self.receive_offer(id, name, size).await?,
             Control::Ready { id } => {
@@ -386,16 +451,30 @@ impl Session {
             Control::Cancel { id, reason } => {
                 if self.incoming.as_ref().is_some_and(|file| file.id == id) {
                     let file = self.incoming.take().unwrap();
-                    eprintln!("Receive failed after {} bytes: {reason}.", file.received);
+                    let received = file.received;
+                    drop(file);
+                    self.receive_error(
+                        &format!("Receive failed after {received} bytes: {reason}."),
+                        true,
+                    )?;
                 }
             }
             Control::Error {
                 reason: SessionError::Offline,
-            } => eprintln!("Peer offline. Resend when the peer returns."),
-            Control::Error { reason } => bail!("{reason}"),
+            } => self.receive_error("Peer offline. Resend when the peer returns.", false)?,
+            Control::Error { reason } => return Err(RelayDeclined(reason).into()),
             _ => bail!("unexpected relay control message"),
         }
         Ok(())
+    }
+
+    fn receive_error(&self, message: &str, ended: bool) -> Result<()> {
+        if let Some(monitor) = self.monitor {
+            monitor.receive_error(message, ended)
+        } else {
+            eprintln!("{message}");
+            Ok(())
+        }
     }
 
     async fn receive_offer(&mut self, id: u64, name: String, size: u64) -> Result<()> {
@@ -404,13 +483,17 @@ impl Session {
         } else if !valid_file_name(&name) {
             FileFailure::InvalidFile
         } else {
-            match Incoming::open(&self.receive_dir, id, name, size).await {
+            let staging = self.monitor.map_or(self.receive_dir, Monitor::staging_dir);
+            match Incoming::open(staging, id, name, size).await {
                 Ok(file) => {
+                    if let Some(monitor) = self.monitor {
+                        monitor.file_started(file.name(), size)?;
+                    }
                     self.incoming = Some(file);
                     return self.send(Control::Ready { id }).await;
                 }
                 Err(error) => {
-                    eprintln!("Receive failed: {error:#}");
+                    self.receive_error(&format!("Receive failed: {error:#}"), false)?;
                     return self
                         .send(Control::Reject {
                             id,
@@ -420,7 +503,7 @@ impl Session {
                 }
             }
         };
-        eprintln!("Receive failed: {reason}.");
+        self.receive_error(&format!("Receive failed: {reason}."), false)?;
         self.send(Control::Reject { id, reason }).await
     }
 
@@ -431,7 +514,7 @@ impl Session {
         };
         if data.len() != file.remaining_chunk_size() {
             self.incoming = None;
-            eprintln!("Receive failed: file size mismatch.");
+            self.receive_error("Receive failed: file size mismatch.", true)?;
             return self
                 .send(Control::Reject {
                     id,
@@ -440,8 +523,12 @@ impl Session {
                 .await;
         }
         if let Err(error) = file.append(data).await {
-            eprintln!("Receive failed after {} bytes: {error:#}", file.received);
+            let received = file.received;
             self.incoming = None;
+            self.receive_error(
+                &format!("Receive failed after {received} bytes: {error:#}"),
+                true,
+            )?;
             return self
                 .send(Control::Reject {
                     id,
@@ -450,6 +537,9 @@ impl Session {
                 .await;
         }
         let bytes = file.received;
+        if let Some(monitor) = self.monitor {
+            monitor.file_progress(bytes);
+        }
         self.send(Control::Progress { id, bytes }).await
     }
 
@@ -459,11 +549,12 @@ impl Session {
         }
         let file = self.incoming.take().unwrap();
         if !file.verified(sha256) {
-            eprintln!(
-                "Receive failed after {} bytes: size or SHA-256 mismatch.",
-                file.received
-            );
+            let received = file.received;
             drop(file);
+            self.receive_error(
+                &format!("Receive failed after {received} bytes: size or SHA-256 mismatch."),
+                true,
+            )?;
             return self
                 .send(Control::Reject {
                     id,
@@ -472,13 +563,20 @@ impl Session {
                 .await;
         }
         let size = file.size;
-        match file.publish(&self.receive_dir).await {
+        match file.publish(self.receive_dir).await {
             Ok(path) => {
-                println!("Receive complete ({size} bytes): {}", path.display());
+                if let Some(monitor) = self.monitor {
+                    monitor.file_completed(&path, size)?;
+                } else {
+                    println!("Receive complete ({size} bytes): {}", path.display());
+                }
                 self.send(Control::Receipt { id }).await
             }
             Err(error) => {
-                eprintln!("Receive failed after {size} bytes: {error:#}");
+                self.receive_error(
+                    &format!("Receive failed after {size} bytes: {error:#}"),
+                    true,
+                )?;
                 self.send(Control::Reject {
                     id,
                     reason: FileFailure::ReceiveWrite,
