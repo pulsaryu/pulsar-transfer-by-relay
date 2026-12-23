@@ -2,6 +2,14 @@
 
 适用系统为带桌面和 Explorer 的 Windows Server 2012 R2 x64。将便携包中的两个 EXE 解压到 `C:\ProgramData\Pulsar\bin`。接收程序可在开机后无人登录时运行，托盘在用户登录后显示。托盘通过 `Shell_NotifyIconW` 和原生 Win32 菜单显示状态。 [Microsoft 通知区域 API](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyiconw) · [Windows 任务栏](https://learn.microsoft.com/en-us/windows/win32/shell/taskbar)
 
+## 双击手动启动
+
+把 `Start-Pulsar.vbs` 放到便携包的两个 EXE 同一目录，再放入外部的 `ca.pem`、`access-token` 和 `pair-code.txt`。双击脚本即可启动接收和托盘。文件缺失会弹窗列出文件名。请使用有权读取凭据并写入收件和状态目录的桌面账号。 [启动脚本](../deploy/windows/Start-Pulsar.vbs)
+
+- 默认配对 ID 为 `ec08bf36d346865a4a0fcd9a528a8689`，中继为 `wss://120.24.151.19/v1/ws`，收件目录为 `D:\transfer\Received`。需要更改时，在记事本编辑脚本开头的三个常量。
+- Windows Script Host 用 `Shell.Application.ShellExecute` 的隐藏窗口方式启动两个独立进程，工作目录取自脚本所在目录，凭据通过文件路径传给接收程序。脚本随后退出。两个进程都使用 `%ProgramData%\Pulsar\state`，日志为该目录下的 `receive.log`。 [Windows Script Host](https://learn.microsoft.com/en-us/windows/win32/com/using-com-objects-in-windows-script-host) · [ShellExecute](https://learn.microsoft.com/en-us/windows/win32/shell/shell-shellexecute)
+- 再次双击会复用配置匹配的后台接收进程，托盘已退出时重新打开托盘。脚本通过 WMI 检查现有进程并提示配置冲突。遇到权限受限的进程时，托盘可显示共享目录内的已有快照。用托盘的 `Exit tray` 关闭界面。需要同时停止接收时，在任务管理器的「详细信息」页选中以 `receive` 子命令运行的 `pulsar-transfer.exe`，结束该进程。 [Win32_Process](https://learn.microsoft.com/windows/win32/cimwin32prov/win32-process)
+
 ## 准备目录和账号
 
 1. 准备一个有「作为批处理作业登录」权限的接收账号，例如本机普通账号 `PulsarReceiver`。在目录属性的「安全」页给该账号授予 `bin` 读取及执行权限，以及 `state` 和 `inbox` 的修改权限。
