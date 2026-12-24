@@ -65,7 +65,8 @@ pub async fn run(options: Options) -> Result<()> {
 
     let connect_deadline = Instant::now() + Duration::from_secs(options.connect_timeout.into());
     let Endpoint { relay, ca_file } = options.endpoint;
-    let mut socket = connection::connect(&relay, &ca_file, &token, Some(connect_deadline)).await?;
+    let mut socket =
+        connection::connect(&relay, ca_file.as_deref(), &token, Some(connect_deadline)).await?;
     let result = async {
         let peer_online = timeout_at(connect_deadline, crate::pair(&mut socket, request))
             .await

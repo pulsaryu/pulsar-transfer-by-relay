@@ -59,9 +59,9 @@ struct Endpoint {
     /// Relay endpoint, such as wss://192.0.2.10/v1/ws.
     #[arg(long)]
     relay: String,
-    /// PEM file containing the private CA root certificate.
-    #[arg(long)]
-    ca_file: PathBuf,
+    /// Replace the built-in relay CA with the roots in this PEM file.
+    #[arg(long, value_name = "PEM_FILE")]
+    ca_file: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -90,7 +90,7 @@ async fn main() -> Result<()> {
     };
     let token = read_token(connection.token_file.as_deref())?;
     let Endpoint { relay, ca_file } = connection.endpoint;
-    let mut socket = connection::connect(&relay, &ca_file, &token, None).await?;
+    let mut socket = connection::connect(&relay, ca_file.as_deref(), &token, None).await?;
     let peer_online = timeout(HANDSHAKE_TIMEOUT, pair(&mut socket, request))
         .await
         .context("pairing response timed out")??;

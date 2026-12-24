@@ -3,6 +3,7 @@ Option Explicit
 Const PairId = "ec08bf36d346865a4a0fcd9a528a8689"
 Const RelayUrl = "wss://120.24.151.19/v1/ws"
 Const ReceiveDir = "D:\transfer\Received"
+Const CaFile = "" ' Leave blank to use the built-in relay CA.
 Const ReceiverExe = "pulsar-transfer.exe"
 Const TrayExe = "pulsar-tray.exe"
 
@@ -24,14 +25,24 @@ End If
 Sub Start()
     Dim name, missing, environment, stateRoot, processes, sessionId
     Dim process, arguments, receiverRunning, receiverUnreadable, trayRunning, desktop
+    Dim caPath, caArgument
     missing = ""
-    For Each name In Array(ReceiverExe, TrayExe, "ca.pem", "access-token", "pair-code.txt")
+    For Each name In Array(ReceiverExe, TrayExe, "access-token", "pair-code.txt")
         If Not fs.FileExists(fs.BuildPath(scriptDir, name)) Then
             missing = missing & vbCrLf & "  " & name
         End If
     Next
     If Len(missing) > 0 Then
         Fail "Place the missing files beside Start-Pulsar.vbs." & vbCrLf & scriptDir & vbCrLf & missing
+    End If
+    caPath = ""
+    caArgument = ""
+    If Len(CaFile) > 0 Then
+        caPath = CaFile
+        If Len(fs.GetDriveName(caPath)) = 0 Then caPath = fs.BuildPath(scriptDir, caPath)
+        caPath = fs.GetAbsolutePathName(caPath)
+        If Not fs.FileExists(caPath) Then Fail "Could not find the configured CA file." & vbCrLf & caPath
+        caArgument = " --ca-file " & Quoted(caPath)
     End If
 
     Set environment = CreateObject("WScript.Shell").Environment("PROCESS")
@@ -61,7 +72,7 @@ Sub Start()
                     Set arguments = ParseArguments(process.CommandLine)
                     If arguments.Count >= 3 Then
                         If ArgumentAt(arguments, 1) = "receive" Then
-                            If MatchesReceiver(arguments) Then receiverRunning = True
+                            If MatchesReceiver(arguments, caPath) Then receiverRunning = True
                         End If
                     End If
                 End If
@@ -97,8 +108,7 @@ Sub Start()
     Set desktop = CreateObject("Shell.Application")
     If Not receiverRunning Then
         desktop.ShellExecute fs.BuildPath(scriptDir, ReceiverExe), _
-            "receive " & PairId & " --relay " & Quoted(RelayUrl) & _
-            " --ca-file " & Quoted(fs.BuildPath(scriptDir, "ca.pem")) & _
+            "receive " & PairId & " --relay " & Quoted(RelayUrl) & caArgument & _
             " --token-file " & Quoted(fs.BuildPath(scriptDir, "access-token")) & _
             " --code-file " & Quoted(fs.BuildPath(scriptDir, "pair-code.txt")) & _
             " --receive-dir " & Quoted(ReceiveDir) & " --state-dir " & Quoted(stateDir), _
@@ -176,13 +186,14 @@ Function ProcessSession(process)
     On Error GoTo 0
 End Function
 
-Function MatchesReceiver(arguments)
-    Dim sameState, samePair, sameFolder
+Function MatchesReceiver(arguments, caPath)
+    Dim sameState, samePair, sameFolder, sameCa
     sameState = SamePath(OptionValue(arguments, "--state-dir", stateDir), stateDir)
     samePair = ArgumentAt(arguments, 2) = PairId And _
         OptionValue(arguments, "--relay", "") = RelayUrl
     sameFolder = SamePath(OptionValue(arguments, "--receive-dir", ""), ReceiveDir)
-    MatchesReceiver = sameState And samePair And sameFolder
+    sameCa = Len(caPath) = 0 Or SamePath(OptionValue(arguments, "--ca-file", ""), caPath)
+    MatchesReceiver = sameState And samePair And sameFolder And sameCa
     If Not MatchesReceiver And (sameState Or samePair Or sameFolder) Then
         Fail "A receiver is already running with different settings for this pair, receiving folder or status directory." & _
             vbCrLf & "Use that receiver or stop it before launching this one."

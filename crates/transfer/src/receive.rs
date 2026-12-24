@@ -69,7 +69,8 @@ async fn serve(options: Options, receive_dir: &Path, monitor: &Monitor) -> Resul
         unreachable!("the receiver only joins existing pairs");
     };
     let _ = monitor.secrets.set([token.clone(), code.clone()]);
-    let relay = connection::Relay::new(&options.endpoint.relay, &options.endpoint.ca_file)?;
+    let relay =
+        connection::Relay::new(&options.endpoint.relay, options.endpoint.ca_file.as_deref())?;
     let _lock = monitor.prepare_staging()?;
 
     let mut backoff = INITIAL_BACKOFF;

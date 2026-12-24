@@ -366,6 +366,11 @@ def exercise(binaries, directory, mib, cleanup, compat_binaries=None):
     )
     assert old_tls.returncode != 0 and "alert" in old_tls.stderr, old_tls.stderr
     fail_client(client_args(relay, wrong_token, recv_a), "HTTP 401")
+    default_trust = client_args(relay, token, recv_a)
+    ca_index = default_trust.index("--ca-file")
+    del default_trust[ca_index:ca_index + 2]
+    fail_client(default_trust, "UnknownIssuer")
+    fail_client(client_args(relay, token, recv_a, ca=directory / "missing-ca.pem"), "open relay CA file")
     fail_client(client_args(relay, token, recv_a, ca=wrong_ca), "UnknownIssuer")
     for case, error in (("wrong-ip", "certificate not valid for name"), ("expired", "expired")):
         disk = directory / case
@@ -374,7 +379,7 @@ def exercise(binaries, directory, mib, cleanup, compat_binaries=None):
         other.ready(check_tls=False)
         fail_client(client_args(other, token, recv_a), error)
         other.close()
-    print("PASS HTTPS /healthz, TLS 1.2 ECDSA GCM, TLS 1.1 rejected, Bearer auth, correct IP and CA, rejects wrong CA/IP and expired certificate", flush=True)
+    print("PASS HTTPS /healthz, TLS 1.2 ECDSA GCM, TLS 1.1 rejected, Bearer auth, default and explicit CA selection, rejects wrong CA/IP and expired certificate", flush=True)
 
     a = manage(Process(*client_args(relay, token, recv_a)))
     pair_id = a.expect("Pair ID: ").split("Pair ID: ", 1)[1]

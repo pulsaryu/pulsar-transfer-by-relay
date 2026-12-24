@@ -1,7 +1,7 @@
 use std::{
     fmt,
     fs::File,
-    io::BufReader,
+    io::{BufRead, BufReader},
     net::{IpAddr, SocketAddr},
     path::Path,
 };
@@ -25,6 +25,8 @@ use tokio_tungstenite::{
 
 #[cfg(windows)]
 mod win_socket;
+
+const EMBEDDED_RELAY_CA: &[u8] = include_bytes!("../certs/relay-ca.pem");
 
 #[cfg(windows)]
 type TlsStream = tokio_native_tls::TlsStream<win_socket::Transport>;
@@ -62,7 +64,7 @@ impl std::error::Error for VerifyTls {}
 
 pub async fn connect(
     relay: &str,
-    ca_file: &Path,
+    ca_file: Option<&Path>,
     token: &str,
     deadline: Option<Instant>,
 ) -> Result<Socket> {
@@ -76,9 +78,9 @@ pub struct Relay {
 }
 
 impl Relay {
-    pub fn new(relay: &str, ca_file: &Path) -> Result<Self> {
+    pub fn new(relay: &str, ca_file: Option<&Path>) -> Result<Self> {
         let (uri, address) = parse_address(relay)?;
-        let tls = tls_connector(ca_file).context("load relay CA file")?;
+        let tls = tls_connector(ca_file)?;
         Ok(Self { uri, address, tls })
     }
 
@@ -150,21 +152,27 @@ fn parse_address(relay: &str) -> Result<(Uri, SocketAddr)> {
     Ok((uri, SocketAddr::new(ip, port)))
 }
 
-fn ca_file_reader(path: &Path) -> Result<BufReader<File>> {
-    Ok(BufReader::new(File::open(path).context("open CA file")?))
+fn tls_connector(ca_file: Option<&Path>) -> Result<TlsConnector> {
+    if let Some(path) = ca_file {
+        let file =
+            File::open(path).with_context(|| format!("open relay CA file {}", path.display()))?;
+        return tls_connector_from_pem(&mut BufReader::new(file))
+            .with_context(|| format!("load relay CA file {}", path.display()));
+    }
+    let mut pem = EMBEDDED_RELAY_CA;
+    tls_connector_from_pem(&mut pem).context("load embedded relay CA")
 }
 
 #[cfg(not(windows))]
-fn tls_connector(ca_file: &Path) -> Result<TlsConnector> {
+fn tls_connector_from_pem(input: &mut dyn BufRead) -> Result<TlsConnector> {
     use std::sync::Arc;
 
-    let mut input = ca_file_reader(ca_file)?;
     let mut roots = rustls::RootCertStore::empty();
-    for cert in certs(&mut input) {
+    for cert in certs(input) {
         roots.add(cert?)?;
     }
     if roots.is_empty() {
-        bail!("CA file contains no PEM certificates");
+        bail!("no PEM certificates found");
     }
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -176,11 +184,10 @@ fn tls_connector(ca_file: &Path) -> Result<TlsConnector> {
 }
 
 #[cfg(windows)]
-fn tls_connector(ca_file: &Path) -> Result<TlsConnector> {
-    let mut input = ca_file_reader(ca_file)?;
-    let roots = certs(&mut input).collect::<std::io::Result<Vec<_>>>()?;
+fn tls_connector_from_pem(input: &mut dyn BufRead) -> Result<TlsConnector> {
+    let roots = certs(input).collect::<std::io::Result<Vec<_>>>()?;
     if roots.is_empty() {
-        bail!("CA file contains no PEM certificates");
+        bail!("no PEM certificates found");
     }
     let mut builder = native_tls::TlsConnector::builder();
     builder
