@@ -143,22 +143,41 @@ impl Store {
                 warn!(%error, "could not create pair");
                 SessionError::Storage
             }),
-            Control::Join { pair_id, code } => {
-                if !valid_hex(&pair_id, PAIR_ID_LEN) || !valid_hex(&code, PAIR_CODE_LEN) {
-                    return Err(SessionError::InvalidPair);
-                }
-                let pair = self
-                    .pairs
-                    .get_mut(&pair_id)
-                    .ok_or(SessionError::InvalidPair)?;
-                if !bool::from(pair.code_hash.ct_eq(&digest(&code))) {
-                    return Err(SessionError::InvalidPair);
-                }
-                let slot = pair.enter(&pair_id, None, peer)?;
-                Ok((pair_id, slot))
-            }
+            Control::Join { pair_id, code } => self.join(pair_id, &code, peer, false),
+            Control::Register { pair_id, code } => self.join(pair_id, &code, peer, true),
             _ => Err(SessionError::Protocol),
         }
+    }
+
+    fn join(
+        &mut self,
+        pair_id: String,
+        code: &str,
+        peer: Arc<Peer>,
+        register: bool,
+    ) -> Result<(String, usize), SessionError> {
+        if !valid_hex(&pair_id, PAIR_ID_LEN) || !valid_hex(code, PAIR_CODE_LEN) {
+            return Err(SessionError::InvalidPair);
+        }
+        let hash = digest(code);
+        // A receiver saves its generated credentials before requesting registration.
+        // Retrying after a lost response can join only with the currently valid code.
+        if register && !self.pairs.contains_key(&pair_id) {
+            self.persist(&pair_id, hash).map_err(|error| {
+                warn!(%error, "could not register pair");
+                SessionError::Storage
+            })?;
+            self.pairs.insert(pair_id.clone(), Pair::new(hash));
+        }
+        let pair = self
+            .pairs
+            .get_mut(&pair_id)
+            .ok_or(SessionError::InvalidPair)?;
+        if !bool::from(pair.code_hash.ct_eq(&hash)) {
+            return Err(SessionError::InvalidPair);
+        }
+        let slot = pair.enter(&pair_id, None, peer)?;
+        Ok((pair_id, slot))
     }
 
     pub fn rotate(&mut self, pair_id: &str) -> Result<Rotation> {

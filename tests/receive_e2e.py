@@ -24,6 +24,11 @@ def eventually(check, label, seconds=20):
     raise AssertionError(f"Timed out waiting for {label}")
 
 
+def read_status(state):
+    path = state / "status.json"
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
 def exercise(client, sender, relay_binaries, root, stack):
     ca, wrong_ca, key = make_certificates(root)
     token = secret_file(root / "token", secrets.token_hex(32))
@@ -57,10 +62,6 @@ def exercise(client, sender, relay_binaries, root, stack):
             sender, "send", pair_id, "--relay", relay.url, "--ca-file", ca,
             "--token-file", token, "--code-file", code_file, *options,
         ]
-
-    def read_status(state):
-        path = state / "status.json"
-        return json.loads(path.read_text()) if path.exists() else {}
 
     def wait_status(phase, state=state, **fields):
         def matches():

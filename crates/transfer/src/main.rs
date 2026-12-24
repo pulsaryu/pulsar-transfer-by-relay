@@ -15,9 +15,11 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use pulsar_protocol::{
-    Control, FileFailure, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, IO_TIMEOUT, PAIR_CODE_LEN, PAIR_ID_LEN,
-    SessionError, TEXT_LIMIT, decode_chunk, valid_file_name, valid_hex, valid_token,
+    Control, FileFailure, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, IO_TIMEOUT, PAIR_ID_LEN, Pairing,
+    SessionError, TEXT_LIMIT, decode_chunk, default_token, read_token_file, valid_file_name,
+    valid_hex, valid_token,
 };
+use pulsar_transfer::enrollment::write_private;
 use tokio::{
     sync::mpsc,
     time::{Instant, sleep_until, timeout},
@@ -38,13 +40,17 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Create a reusable pair and wait for a peer.
-    Create(Connection),
-    /// Join or rejoin an existing pair.
-    Join {
-        pair_id: String,
-        /// Read the pairing code from a file instead of prompting.
+    Create {
+        /// Save the new share code to a private file without displaying it.
         #[arg(long)]
         code_file: Option<PathBuf>,
+        #[command(flatten)]
+        connection: Connection,
+    },
+    /// Join or rejoin an existing pair.
+    Join {
+        #[command(flatten)]
+        pairing: PairingInput,
         #[command(flatten)]
         connection: Connection,
     },
@@ -56,19 +62,67 @@ enum Command {
 
 #[derive(Args)]
 struct Endpoint {
-    /// Relay endpoint, such as wss://192.0.2.10/v1/ws.
+    /// Relay endpoint override, such as wss://192.0.2.10/v1/ws.
     #[arg(long)]
-    relay: String,
+    relay: Option<String>,
     /// Replace the built-in relay CA with the roots in this PEM file.
     #[arg(long, value_name = "PEM_FILE")]
     ca_file: Option<PathBuf>,
+}
+
+impl Endpoint {
+    fn relay(&self) -> Result<&str> {
+        self.relay
+            .as_deref()
+            .or_else(|| option_env!("PULSAR_DEFAULT_RELAY").filter(|url| !url.is_empty()))
+            .context("relay address is required; use --relay")
+    }
+}
+
+#[derive(Args)]
+struct PairingInput {
+    /// Legacy pair ID. Omit it when using a share code.
+    pair_id: Option<String>,
+    /// Read a share code from a file, or a legacy code when given a pair ID.
+    #[arg(long)]
+    code_file: Option<PathBuf>,
+}
+
+impl PairingInput {
+    fn read(self, interactive: bool) -> Result<Pairing> {
+        if self
+            .pair_id
+            .as_deref()
+            .is_some_and(|id| !valid_hex(id, PAIR_ID_LEN))
+        {
+            bail!("invalid pair ID; enter a share code at the prompt or use --code-file");
+        }
+        let code = match self.code_file {
+            Some(path) => fs::read_to_string(path)
+                .context("read pairing code file")?
+                .trim()
+                .to_owned(),
+            None if interactive => prompt_secret("Pairing code")?,
+            None => bail!("pairing code file is required; use --code-file"),
+        };
+        if let Some(pairing) = Pairing::from_share_code(&code) {
+            if self.pair_id.is_some_and(|id| id != pairing.pair_id()) {
+                bail!("pair ID does not match the share code");
+            }
+            return Ok(pairing);
+        }
+        match self.pair_id {
+            Some(pair_id) => Pairing::new(pair_id, code).context("invalid pairing code format"),
+            None => bail!("invalid share code format"),
+        }
+    }
 }
 
 #[derive(Args)]
 struct Connection {
     #[command(flatten)]
     endpoint: Endpoint,
-    /// Read the relay access token from a file instead of prompting.
+    /// Override the built-in relay access token with a file.
     #[arg(long)]
     token_file: Option<PathBuf>,
     /// Directory for completed downloads.
@@ -78,22 +132,28 @@ struct Connection {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let (connection, request) = match Cli::parse().command {
-        Command::Create(connection) => (connection, Control::Create),
-        Command::Join {
-            pair_id,
+    let (connection, request, output_file) = match Cli::parse().command {
+        Command::Create {
             code_file,
             connection,
-        } => (connection, join_request(pair_id, code_file.as_deref())?),
+        } => (connection, Control::Create, code_file),
+        Command::Join {
+            pairing,
+            connection,
+        } => (connection, pairing.read(true)?.join_request(), None),
         Command::Send(options) => return send::run(options).await,
         Command::Receive(options) => return receive::run(options).await,
     };
-    let token = read_token(connection.token_file.as_deref())?;
-    let Endpoint { relay, ca_file } = connection.endpoint;
-    let mut socket = connection::connect(&relay, ca_file.as_deref(), &token, None).await?;
-    let peer_online = timeout(HANDSHAKE_TIMEOUT, pair(&mut socket, request))
-        .await
-        .context("pairing response timed out")??;
+    let token = read_token(connection.token_file.as_deref(), true)?;
+    let endpoint = connection.endpoint;
+    let mut socket =
+        connection::connect(endpoint.relay()?, endpoint.ca_file.as_deref(), &token, None).await?;
+    let peer_online = timeout(
+        HANDSHAKE_TIMEOUT,
+        pair(&mut socket, request, output_file.as_deref()),
+    )
+    .await
+    .context("pairing response timed out")??;
     println!("Enter a line of text, /send <file path>, or /quit.");
     let result = run_session(
         socket,
@@ -105,38 +165,32 @@ async fn main() -> Result<()> {
     .await;
     if result.is_err() {
         eprintln!(
-            "Relay disconnected. Use join with the pair ID and current code, then resend manually."
+            "Relay disconnected. Use join with the current share code, then resend manually."
         );
     }
     result
 }
 
-fn join_request(pair_id: String, code_file: Option<&Path>) -> Result<Control> {
-    if !valid_hex(&pair_id, PAIR_ID_LEN) {
-        bail!("invalid pair ID");
+fn read_token(path: Option<&Path>, interactive: bool) -> Result<String> {
+    if let Some(path) = path {
+        return read_token_file(path).context("read Relay access token file");
     }
-    let code = read_secret(code_file, "Pairing code")?;
-    if !valid_hex(&code, PAIR_CODE_LEN) {
-        bail!("invalid pairing code format");
+    if let Some(token) = default_token() {
+        return Ok(token.to_owned());
     }
-    Ok(Control::Join { pair_id, code })
-}
-
-fn read_token(path: Option<&Path>) -> Result<String> {
-    let token = read_secret(path, "Relay access token")?;
+    if !interactive {
+        bail!("relay access token is required; use --token-file");
+    }
+    let token = prompt_secret("Relay access token")?;
     if !valid_token(&token) {
         bail!("invalid access token format");
     }
     Ok(token)
 }
 
-fn read_secret(path: Option<&Path>, label: &str) -> Result<String> {
-    let value = match path {
-        Some(path) => fs::read_to_string(path)
-            .with_context(|| format!("read {label} file {}", path.display()))?,
-        None => rpassword::prompt_password(format!("{label}: "))
-            .with_context(|| format!("read {label}"))?,
-    };
+fn prompt_secret(label: &str) -> Result<String> {
+    let value = rpassword::prompt_password(format!("{label}: "))
+        .with_context(|| format!("read {label}"))?;
     Ok(value.trim().to_owned())
 }
 
@@ -144,11 +198,28 @@ fn control_message(control: &Control) -> Result<Message> {
     Ok(Message::Text(serde_json::to_string(control)?.into()))
 }
 
-async fn pair(socket: &mut Socket, request: Control) -> Result<bool> {
+async fn pair(socket: &mut Socket, request: Control, output_file: Option<&Path>) -> Result<bool> {
     let paired = request_pair(socket, &request).await?;
+    let credentials = if matches!(request, Control::Create) {
+        let code = paired
+            .code
+            .context("relay did not include a pairing code")?;
+        let pairing = Pairing::new(paired.pair_id.clone(), code)
+            .context("relay returned invalid pairing credentials")?;
+        let share = pairing.share_code();
+        if let Some(path) = output_file {
+            write_private(path, share.as_bytes(), false).context("save share code file")?;
+            None
+        } else {
+            println!("Share code: {share}");
+            Some(pairing)
+        }
+    } else {
+        None
+    };
     println!("Pair ID: {}", paired.pair_id);
-    if let Some(code) = paired.code {
-        println!("Pair code: {code}");
+    if let Some(pairing) = credentials {
+        println!("Pair code: {}", pairing.code());
     }
     print_presence(paired.peer_online);
     Ok(paired.peer_online)

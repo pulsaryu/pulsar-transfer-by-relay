@@ -92,3 +92,17 @@ pub fn default_directory() -> PathBuf {
     }
     PathBuf::from("./pulsar-state")
 }
+
+pub fn enrollment_directory() -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let profile = std::env::var_os("LOCALAPPDATA")
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is unavailable")
+            })?;
+        Ok(PathBuf::from(profile).join("Pulsar").join("state"))
+    }
+    #[cfg(not(windows))]
+    Ok(default_directory())
+}

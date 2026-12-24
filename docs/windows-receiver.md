@@ -4,11 +4,18 @@
 
 ## 双击手动启动
 
-把 `Start-Pulsar.vbs`、`pulsar-transfer.exe`、`pulsar-tray.exe`、`access-token` 和 `pair-code.txt` 放在同一目录。默认使用内置的 Pulsar 中继 CA，无需放置 `ca.pem`。双击脚本即可启动接收和托盘。缺少必需文件时会弹窗列出文件名。请使用有权读取凭据并写入收件和状态目录的桌面账号。
+将 `Start-Pulsar.vbs`、`pulsar-transfer.exe` 和 `pulsar-tray.exe` 解压到同一目录，双击脚本。内置中继地址、CA 和匹配访问令牌的构建可直接连接。脚本以隐藏窗口启动接收程序和托盘。接收程序在连接中继前保存一个待登记的配对，首次成功登记后托盘菜单启用 **Show pairing code** 和 **Copy pairing code**。将完整码通过私密渠道交给另一端。
 
-- 默认配对 ID 为 `ec08bf36d346865a4a0fcd9a528a8689`，中继为 `wss://120.24.151.19/v1/ws`，收件目录为 `D:\transfer\Received`。需要更改时，在记事本编辑脚本开头的常量。使用其他 CA 时，将 `CaFile` 设为 PEM 的绝对路径或相对于脚本目录的路径，例如 `Const CaFile = "ca.pem"`。脚本会检查指定文件并传递 `--ca-file`。修改 CA 设置后，重新启动接收进程以使其生效。
-- Windows Script Host 用 `Shell.Application.ShellExecute` 的隐藏窗口方式启动两个独立进程，工作目录取自脚本所在目录，凭据通过文件路径传给接收程序。脚本随后退出。两个进程都使用 `%ProgramData%\Pulsar\state`，日志为该目录下的 `receive.log`。 [Windows Script Host](https://learn.microsoft.com/en-us/windows/win32/com/using-com-objects-in-windows-script-host) · [ShellExecute](https://learn.microsoft.com/en-us/windows/win32/shell/shell-shellexecute)
-- 再次双击会复用配置匹配的后台接收进程，托盘已退出时重新打开托盘。脚本通过 WMI 检查现有进程并提示配置冲突。遇到权限受限的进程时，托盘可显示共享目录内的已有快照。用托盘的 `Exit tray` 关闭界面。需要同时停止接收时，在任务管理器的「详细信息」页选中以 `receive` 子命令运行的 `pulsar-transfer.exe`，结束该进程。 [Win32_Process](https://learn.microsoft.com/windows/win32/cimwin32prov/win32-process)
+- 便携模式默认将状态保存在 `%LOCALAPPDATA%\Pulsar\state`，收件放入 `%LOCALAPPDATA%\Pulsar\received`。使用同一 Windows 账号启动即可复用。状态目录含 `pairing.json` 和收件日志，应限制给接收账号及经授权的管理员。
+- 需要覆盖时，在记事本修改脚本开头的常量。用 `RelayUrl` 指定与证书 SAN 匹配的中继地址。用 `CaFile`、`TokenFile` 指定所需文件。文件路径可相对于脚本所在目录。显式令牌文件必须含有效令牌，修改时也在中继同步设置。用 `ReceiveDir` 和 `StateDir` 调整本机目录。切换到另一个中继时使用单独的状态目录。
+- 双击两次仍由一个接收进程使用同一状态目录。托盘每个桌面登录会话运行一份，已退出时可双击脚本重新打开。修改脚本设置后，在任务管理器结束以 `receive` 运行的对应接收进程再启动。更换状态目录时也退出旧托盘。托盘的 **Exit tray** 仅关闭界面。
+- 保留旧配对时，可在脚本中设置 `PairId` 和 `CodeFile`。未指定 `CodeFile` 时，旧配对模式读取脚本旁的 `pair-code.txt`。普通构建还要设置 `TokenFile`。先前配置的计划任务和凭据文件也可继续使用。
+
+## 刷新配对码
+
+1. 从托盘的 **Show pairing code** 查看管理用 Pair ID。用中继的本机管理账号运行 `pulsar-relay rotate-code PAIR_ID --share-code`，替换命令中的 ID。命令会关闭该配对的在线连接并显示新的完整配对码。
+2. 在接收用户的受限目录将新码保存为一行 ASCII 文本。保持 `PairId` 为空，将脚本的 `CodeFile` 临时指向该文件，再双击。接收程序会用新码加入原配对，成功后更新本地持久记录。
+3. 等托盘重新显示在线，并用 **Copy pairing code** 取得新码。将 `CodeFile` 清空并移走临时文件。发送端需要使用新码。旧格式的显式接收任务可以继续使用管理命令的原输出，并更新任务引用的凭据文件。
 
 ## 准备目录和账号
 
@@ -31,7 +38,7 @@
 将示例的配对 ID 和 IP 换成实际值。IP 应与服务证书的 IP SAN 匹配。任务参数通过路径引用凭据文件。使用其他 CA 时，将公共根证书放在接收账号可读的路径，并追加 `--ca-file "C:\ProgramData\Pulsar\ca\relay-ca.pem"`。
 
 ```text
-receive 0123456789abcdef0123456789abcdef --relay wss://203.0.113.20/v1/ws --token-file "C:\ProgramData\Pulsar\private\access-token" --code-file "C:\ProgramData\Pulsar\private\pair-code.txt" --receive-dir "C:\ProgramData\Pulsar\inbox" --state-dir "C:\ProgramData\Pulsar\state"
+receive PAIR_ID --relay wss://203.0.113.20/v1/ws --token-file "C:\ProgramData\Pulsar\private\access-token" --code-file "C:\ProgramData\Pulsar\private\pair-code.txt" --receive-dir "C:\ProgramData\Pulsar\inbox" --state-dir "C:\ProgramData\Pulsar\state"
 ```
 
 保存后在任务列表右键选「运行」。检查任务状态为「正在运行」，并在 `state\receive.log` 查找 `relay_connected`。每次重复触发会启动已退出的接收程序，任务计划程序会跳过仍在运行的实例。停机时先「禁用」任务，再选「结束」停止当前进程。恢复时选「启用」，再选「运行」。任务计划程序强制结束进程时，托盘会在心跳超过约 20 秒后显示离线，下一次启动会清理未完成的临时文件。在前台手动运行时，可按 Ctrl+C 正常停止并写入停止状态。 [Task Scheduler 登录类型](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type) · [开机触发器的重复设置](https://learn.microsoft.com/en-us/windows/win32/taskschd/boottrigger) · [失败重启设置](https://learn.microsoft.com/en-us/windows/win32/taskschd/tasksettings-restartinterval)

@@ -84,6 +84,10 @@ impl Relay {
         Ok(Self { uri, address, tls })
     }
 
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
     pub async fn connect(&self, token: &str, deadline: Option<Instant>) -> Result<Socket> {
         let phase_deadline = || deadline.unwrap_or_else(|| Instant::now() + HANDSHAKE_TIMEOUT);
         let tcp = timeout_at(phase_deadline(), TcpStream::connect(self.address))

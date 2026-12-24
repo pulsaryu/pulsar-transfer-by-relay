@@ -7,22 +7,22 @@ use pulsar_protocol::{Control, FileFailure, TEXT_LIMIT};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::{Endpoint, connection, connection::Socket, control_message, files::Outgoing};
+use crate::{
+    Endpoint, PairingInput, connection, connection::Socket, control_message, files::Outgoing,
+};
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Args)]
 #[command(group(ArgGroup::new("content").args(["text", "file"]).required(true)))]
 pub struct Options {
-    pair_id: String,
+    #[command(flatten)]
+    pairing: PairingInput,
     #[command(flatten)]
     endpoint: Endpoint,
-    /// File containing the relay access token.
+    /// Override the built-in relay access token with a file.
     #[arg(long)]
-    token_file: PathBuf,
-    /// File containing the existing pairing code.
-    #[arg(long)]
-    code_file: PathBuf,
+    token_file: Option<PathBuf>,
     /// Send the given UTF-8 text.
     #[arg(long, value_name = "BODY")]
     text: Option<String>,
@@ -46,8 +46,9 @@ enum Payload {
 }
 
 pub async fn run(options: Options) -> Result<()> {
-    let request = crate::join_request(options.pair_id, Some(&options.code_file))?;
-    let token = crate::read_token(Some(&options.token_file))?;
+    let token = crate::read_token(options.token_file.as_deref(), false)?;
+    let prompt_for_share = options.pairing.pair_id.is_none();
+    let request = options.pairing.read(prompt_for_share)?.join_request();
     let idle_timeout = Duration::from_secs(options.idle_timeout.into());
     let payload = if let Some(text) = options.text {
         if text.len() > TEXT_LIMIT {
@@ -64,11 +65,16 @@ pub async fn run(options: Options) -> Result<()> {
     };
 
     let connect_deadline = Instant::now() + Duration::from_secs(options.connect_timeout.into());
-    let Endpoint { relay, ca_file } = options.endpoint;
-    let mut socket =
-        connection::connect(&relay, ca_file.as_deref(), &token, Some(connect_deadline)).await?;
+    let endpoint = options.endpoint;
+    let mut socket = connection::connect(
+        endpoint.relay()?,
+        endpoint.ca_file.as_deref(),
+        &token,
+        Some(connect_deadline),
+    )
+    .await?;
     let result = async {
-        let peer_online = timeout_at(connect_deadline, crate::pair(&mut socket, request))
+        let peer_online = timeout_at(connect_deadline, crate::pair(&mut socket, request, None))
             .await
             .context("pairing response timed out")??;
         if !peer_online {

@@ -3,7 +3,10 @@ use std::{
     ffi::{OsStr, OsString},
     io,
     mem::size_of,
-    os::windows::ffi::{OsStrExt, OsStringExt},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::{FromRawHandle, OwnedHandle},
+    },
     path::{Path, PathBuf},
     process::{Command, ExitCode},
     ptr::null_mut,
@@ -11,11 +14,22 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use pulsar_transfer::status::{self, Phase, Snapshot};
+use pulsar_transfer::{
+    enrollment::Enrollment,
+    status::{self, Phase, Snapshot},
+};
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
-        System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetSystemDirectoryW},
+        Foundation::{
+            ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HWND, LPARAM, LRESULT, POINT, WPARAM,
+        },
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            LibraryLoader::GetModuleHandleW,
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            SystemInformation::GetSystemDirectoryW,
+            Threading::CreateMutexW,
+        },
         UI::{
             Shell::{
                 NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -37,11 +51,14 @@ const OPEN_FOLDER: u32 = 1;
 const SHOW_RECENT: u32 = 2;
 const OPEN_LOG: u32 = 3;
 const EXIT_TRAY: u32 = 4;
+const SHOW_CODE: u32 = 5;
+const COPY_CODE: u32 = 6;
+const CF_UNICODETEXT: u32 = 13;
 
 #[derive(Parser)]
 #[command(version, about = "Pulsar background receiver status")]
 struct Options {
-    /// Directory containing the receiver's status.json and receive.log.
+    /// Directory containing the receiver's status and pairing.
     #[arg(long, default_value_os_t = status::default_directory())]
     state_dir: PathBuf,
 }
@@ -72,7 +89,13 @@ fn run_window(state_dir: PathBuf) -> Result<()> {
     // All calls run on the desktop thread. The hidden, top-level window also
     // receives the broadcast from Explorer when the taskbar is recreated.
     unsafe {
-        if !FindWindowW(CLASS, TITLE).is_null() {
+        let mutex = CreateMutexW(std::ptr::null(), 0, w!("Local\\PulsarReceiverTray"));
+        if mutex.is_null() {
+            return Err(io::Error::last_os_error()).context("open tray instance mutex");
+        }
+        let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
+        let _instance_lock = OwnedHandle::from_raw_handle(mutex);
+        if already_running {
             return Ok(());
         }
         let instance = GetModuleHandleW(std::ptr::null());
@@ -181,6 +204,13 @@ impl Tray {
         Snapshot::read(&self.state_dir).ok()
     }
 
+    fn enrollment(&self) -> Option<Enrollment> {
+        Enrollment::read(&self.state_dir)
+            .ok()
+            .flatten()
+            .filter(|saved| saved.registered)
+    }
+
     fn refresh(&self, window: HWND) {
         let presentation = Presentation::from_snapshot(self.snapshot().as_ref());
         let registered = {
@@ -220,6 +250,11 @@ impl Tray {
         let snapshot = self.snapshot();
         let presentation = Presentation::from_snapshot(snapshot.as_ref());
         let summary = wide(&presentation.summary.replace('&', "&&"));
+        let code_flags = if self.enrollment().is_some() {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
         let mut cursor = POINT::default();
         let selected = unsafe {
             if GetCursorPos(&mut cursor) == 0 {
@@ -230,6 +265,19 @@ impl Tray {
                 return;
             }
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, summary.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            AppendMenuW(
+                menu,
+                code_flags,
+                SHOW_CODE as usize,
+                w!("Show pairing code"),
+            );
+            AppendMenuW(
+                menu,
+                code_flags,
+                COPY_CODE as usize,
+                w!("Copy pairing code"),
+            );
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             let folder_flags = if snapshot.is_some() {
                 MF_STRING
@@ -286,6 +334,7 @@ impl Tray {
                 }
             }
             SHOW_RECENT => self.show_recent(window),
+            SHOW_CODE | COPY_CODE => self.show_code(window, selected == COPY_CODE),
             OPEN_LOG => {
                 if let Err(error) = open_log(&self.state_dir.join(status::LOG_FILE)) {
                     alert(
@@ -298,6 +347,27 @@ impl Tray {
                 DestroyWindow(window);
             },
             _ => {}
+        }
+    }
+
+    fn show_code(&self, window: HWND, copy: bool) {
+        let Some(saved) = self.enrollment() else {
+            alert(window, "No registered pairing code is available yet.");
+            return;
+        };
+        let code = saved.pairing.share_code();
+        if copy {
+            if copy_to_clipboard(window, &code).is_err() {
+                alert(window, "Could not copy the pairing code. Try again.");
+            }
+        } else {
+            let message = wide(format!(
+                "Pairing code\r\n{code}\r\n\r\nPair ID for relay administration\r\n{}",
+                saved.pairing.pair_id()
+            ));
+            unsafe {
+                MessageBoxW(window, message.as_ptr(), TITLE, MB_OK | MB_ICONINFORMATION);
+            }
         }
     }
 
@@ -324,6 +394,41 @@ impl Tray {
         unsafe {
             MessageBoxW(window, message.as_ptr(), TITLE, MB_OK | MB_ICONINFORMATION);
         }
+    }
+}
+
+fn copy_to_clipboard(window: HWND, value: &str) -> io::Result<()> {
+    let text = wide(value);
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, text.len() * size_of::<u16>());
+        if memory.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let buffer = GlobalLock(memory).cast::<u16>();
+        if buffer.is_null() {
+            let error = io::Error::last_os_error();
+            GlobalFree(memory);
+            return Err(error);
+        }
+        std::ptr::copy_nonoverlapping(text.as_ptr(), buffer, text.len());
+        GlobalUnlock(memory);
+
+        let result = if OpenClipboard(window) == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            let result =
+                if EmptyClipboard() == 0 || SetClipboardData(CF_UNICODETEXT, memory).is_null() {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                };
+            CloseClipboard();
+            result
+        };
+        if result.is_err() {
+            GlobalFree(memory);
+        }
+        result
     }
 }
 

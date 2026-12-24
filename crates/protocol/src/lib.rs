@@ -3,6 +3,12 @@ use std::{fmt, time::Duration};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 
+mod auth;
+mod pairing;
+
+pub use auth::{default_token, read_token_file};
+pub use pairing::Pairing;
+
 pub const PATH: &str = "/v1/ws";
 pub const CHUNK_SIZE: usize = 64 * 1024;
 pub const CHUNK_HEADER: usize = size_of::<u64>();
@@ -21,6 +27,10 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Control {
     Create,
+    Register {
+        pair_id: String,
+        code: String,
+    },
     Join {
         pair_id: String,
         code: String,

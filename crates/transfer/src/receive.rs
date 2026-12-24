@@ -3,21 +3,23 @@ use std::{
     fmt,
     fs::{self, File, TryLockError},
     io::Write,
+    net::SocketAddr,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use pulsar_protocol::{Control, HANDSHAKE_TIMEOUT, SessionError};
-use pulsar_transfer::status::{
-    self, LOG_FILE, Phase, Progress, RECENT_LIMIT, Receipt, SNAPSHOT_FILE, Snapshot,
+use pulsar_protocol::{HANDSHAKE_TIMEOUT, PAIR_CODE_LEN, PAIR_ID_LEN, Pairing, SessionError};
+use pulsar_transfer::{
+    enrollment::Enrollment,
+    status::{self, LOG_FILE, Phase, Progress, RECENT_LIMIT, Receipt, SNAPSHOT_FILE, Snapshot},
 };
 use serde_json::{Value, json};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout_at};
 
 use crate::{
-    Endpoint, RelayDeclined, connection, join_request, read_token, request_pair, run_session,
+    Endpoint, PairingInput, RelayDeclined, connection, read_token, request_pair, run_session,
 };
 
 const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
@@ -27,27 +29,33 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Args)]
 pub struct Options {
-    pair_id: String,
+    #[command(flatten)]
+    pairing: PairingInput,
     #[command(flatten)]
     endpoint: Endpoint,
-    /// File containing the relay access token.
+    /// Register and save a pairing on first start. With --code-file, import a share code instead.
+    #[arg(long, conflicts_with = "pair_id")]
+    auto_pair: bool,
+    /// Override the built-in relay access token with a file.
     #[arg(long)]
-    token_file: PathBuf,
-    /// File containing the existing pairing code.
-    #[arg(long)]
-    code_file: PathBuf,
+    token_file: Option<PathBuf>,
     /// Directory for completed downloads.
     #[arg(long, default_value = "./received")]
     receive_dir: PathBuf,
-    /// Directory shared with the status viewer. Defaults to ProgramData\Pulsar\state on Windows.
-    #[arg(long, default_value_os_t = status::default_directory())]
-    state_dir: PathBuf,
+    /// State directory. On Windows, automatic pairing uses the current user's LocalAppData.
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
 }
 
 pub async fn run(options: Options) -> Result<()> {
     let receive_dir =
         std::path::absolute(&options.receive_dir).context("resolve receiving directory")?;
-    let monitor = Monitor::open(&options.state_dir, &receive_dir)?;
+    let state_dir = match &options.state_dir {
+        Some(path) => path.clone(),
+        None if options.auto_pair => status::enrollment_directory()?,
+        None => status::default_directory(),
+    };
+    let monitor = Monitor::open(&state_dir, &receive_dir)?;
     let result = {
         tokio::select! {
             result = serve(options, &receive_dir, &monitor) => result,
@@ -63,28 +71,51 @@ pub async fn run(options: Options) -> Result<()> {
 
 async fn serve(options: Options, receive_dir: &Path, monitor: &Monitor) -> Result<()> {
     monitor.log("receiver_started", json!({"pid": std::process::id()}))?;
-    let request = join_request(options.pair_id, Some(&options.code_file))?;
-    let token = read_token(Some(&options.token_file))?;
-    let Control::Join { pair_id, code } = &request else {
-        unreachable!("the receiver only joins existing pairs");
-    };
-    let _ = monitor.secrets.set([token.clone(), code.clone()]);
-    let relay =
-        connection::Relay::new(&options.endpoint.relay, options.endpoint.ca_file.as_deref())?;
+    let token = read_token(options.token_file.as_deref(), false)?;
+    let relay = connection::Relay::new(
+        options.endpoint.relay()?,
+        options.endpoint.ca_file.as_deref(),
+    )?;
+    let (mut enrollment, mut admission) = prepare_pairing(
+        options.auto_pair,
+        options.pairing,
+        relay.address(),
+        &monitor.state_dir,
+    )?;
+    let _ = monitor.secrets.set([
+        enrollment.pairing.share_code(),
+        enrollment.pairing.code().to_owned(),
+        token.clone(),
+    ]);
     let _lock = monitor.prepare_staging()?;
 
     let mut backoff = INITIAL_BACKOFF;
     loop {
         let result = async {
             let mut socket = relay.connect(&token, None).await?;
+            let request = match admission {
+                Admission::Register => enrollment.pairing.register_request(),
+                Admission::Join | Admission::Import => enrollment.pairing.join_request(),
+            };
             let paired = timeout_at(
                 Instant::now() + HANDSHAKE_TIMEOUT,
                 request_pair(&mut socket, &request),
             )
             .await
-            .context("pairing response timed out")??;
-            if &paired.pair_id != pair_id {
+            .context("pairing response timed out")?
+            .with_context(|| match admission {
+                Admission::Register => "register the saved pairing with the relay",
+                Admission::Join | Admission::Import => "join the relay pair",
+            })?;
+            if paired.pair_id != enrollment.pairing.pair_id() {
                 bail!("relay joined a different pair");
+            }
+            if !matches!(admission, Admission::Join) {
+                enrollment.registered = true;
+                enrollment
+                    .save(&monitor.state_dir)
+                    .map_err(PairingSaveFailed)?;
+                admission = Admission::Join;
             }
             monitor.connection(Phase::Waiting, paired.peer_online, None);
             monitor.log(
@@ -104,6 +135,15 @@ async fn serve(options: Options, receive_dir: &Path, monitor: &Monitor) -> Resul
         let error = match result {
             Ok(()) => anyhow::anyhow!("relay session ended"),
             Err(error) if permanent(&error) => return Err(error),
+            Err(error)
+                if matches!(admission, Admission::Register)
+                    && error
+                        .downcast_ref::<RelayDeclined>()
+                        .is_some_and(|declined| matches!(declined.0, SessionError::Protocol)) =>
+            {
+                return Err(error)
+                    .context("automatic pairing requires a relay that supports registration");
+            }
             Err(error) => error,
         };
         let detail = monitor.safe(&format!("{error:#}"));
@@ -130,8 +170,79 @@ async fn serve(options: Options, receive_dir: &Path, monitor: &Monitor) -> Resul
     }
 }
 
+enum Admission {
+    Join,
+    Register,
+    Import,
+}
+
+fn prepare_pairing(
+    auto_pair: bool,
+    input: PairingInput,
+    relay: SocketAddr,
+    state_dir: &Path,
+) -> Result<(Enrollment, Admission)> {
+    if !auto_pair {
+        let pairing = input.read(false)?;
+        return Ok((
+            Enrollment {
+                relay,
+                pairing,
+                registered: true,
+            },
+            Admission::Join,
+        ));
+    }
+    let saved = Enrollment::read(state_dir).context("read saved pairing")?;
+    if saved.as_ref().is_some_and(|pair| pair.relay != relay) {
+        bail!("saved pairing belongs to a different relay; use a separate state directory");
+    }
+    if input.code_file.is_some() {
+        let pairing = input.read(false)?;
+        if let Some(saved) = saved {
+            if saved.pairing.pair_id() != pairing.pair_id() {
+                bail!("share code belongs to a different pair; use a separate state directory");
+            }
+            if saved.registered && saved.pairing.code() == pairing.code() {
+                return Ok((saved, Admission::Join));
+            }
+        }
+        return Ok((
+            Enrollment {
+                relay,
+                pairing,
+                registered: false,
+            },
+            Admission::Import,
+        ));
+    }
+    if let Some(saved) = saved {
+        let admission = if saved.registered {
+            Admission::Join
+        } else {
+            Admission::Register
+        };
+        return Ok((saved, admission));
+    }
+
+    let mut random = [0; (PAIR_ID_LEN + PAIR_CODE_LEN) / 2];
+    getrandom::fill(&mut random)
+        .map_err(|error| anyhow::anyhow!("OS random generator: {error}"))?;
+    let (id, code) = random.split_at(PAIR_ID_LEN / 2);
+    let pairing = Pairing::new(hex::encode(id), hex::encode(code))
+        .expect("hex encoding produces valid pairing credentials");
+    let pending = Enrollment {
+        relay,
+        pairing,
+        registered: false,
+    };
+    pending.save(state_dir).context("save pending pairing")?;
+    Ok((pending, Admission::Register))
+}
+
 fn permanent(error: &anyhow::Error) -> bool {
     error.is::<LogWriteFailed>()
+        || error.is::<PairingSaveFailed>()
         || error.downcast_ref::<RelayDeclined>().is_some_and(|denied| {
             matches!(denied.0, SessionError::InvalidPair | SessionError::Rotated)
         })
@@ -170,6 +281,21 @@ impl fmt::Display for LogWriteFailed {
 
 impl std::error::Error for LogWriteFailed {}
 
+#[derive(Debug)]
+struct PairingSaveFailed(std::io::Error);
+
+impl fmt::Display for PairingSaveFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("save registered pairing")
+    }
+}
+
+impl std::error::Error for PairingSaveFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 pub struct Monitor {
     state_dir: PathBuf,
     staging_dir: PathBuf,
@@ -177,7 +303,7 @@ pub struct Monitor {
     dirty: Cell<bool>,
     snapshot_failed: Cell<bool>,
     log: File,
-    secrets: OnceCell<[String; 2]>,
+    secrets: OnceCell<[String; 3]>,
     _lock: File,
 }
 
@@ -353,7 +479,8 @@ impl Monitor {
 
     fn safe(&self, value: &str) -> String {
         match self.secrets.get() {
-            Some([token, code]) => value
+            Some([share, code, token]) => value
+                .replace(share, "[redacted]")
                 .replace(code, "[redacted]")
                 .replace(token, "[redacted]"),
             None => value.to_owned(),

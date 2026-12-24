@@ -133,7 +133,9 @@ class Process:
                 start = len(self.lines)
                 remaining = end - time.monotonic()
                 if self.closed or remaining <= 0:
-                    output = re.sub(r"Pair code: [0-9a-f]+", "Pair code: [redacted]", "\n".join(self.lines[-15:]))
+                    output = re.sub(
+                        r"((?:Pair|Share) code: )\S+", r"\1[redacted]", "\n".join(self.lines[-15:]),
+                    )
                     raise AssertionError(f"Expected {text!r} in process output\n{output}")
                 self.condition.wait(remaining)
 
@@ -174,7 +176,8 @@ class Relay(Process):
         super().__init__(
             binaries / "pulsar-relay", "serve", "--listen", f"127.0.0.1:{port}",
             "--cert-file", fixture / f"{case}.pem", "--key-file", key,
-            "--token-file", token, "--state-dir", self.state, "--runtime-dir", self.runtime,
+            *(("--token-file", token) if token is not None else ()),
+            "--state-dir", self.state, "--runtime-dir", self.runtime,
         )
 
     def ready(self, check_tls=True):

@@ -27,7 +27,7 @@ use clap::{Parser, Subcommand};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use pulsar_protocol::{
     Control, HANDSHAKE_TIMEOUT, HEARTBEAT, IDLE_TIMEOUT, IO_TIMEOUT, MESSAGE_LIMIT, PAIR_ID_LEN,
-    PATH, SessionError, valid_hex, valid_token,
+    PATH, Pairing, SessionError, default_token, read_token_file, valid_hex, valid_token,
 };
 use subtle::ConstantTimeEq;
 use tokio::{
@@ -67,13 +67,19 @@ enum Command {
         cert_file: PathBuf,
         #[arg(long)]
         key_file: PathBuf,
+        /// Override the built-in access token with a file.
         #[arg(long)]
-        token_file: PathBuf,
+        token_file: Option<PathBuf>,
         #[arg(long, default_value = "/var/lib/pulsar-relay")]
         state_dir: PathBuf,
     },
     /// Replace a pair's code and end its online sessions.
-    RotateCode { pair_id: String },
+    RotateCode {
+        pair_id: String,
+        /// Display the complete share code for current clients.
+        #[arg(long)]
+        share_code: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -86,7 +92,10 @@ struct Relay {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::RotateCode { pair_id } => rotate(&cli.runtime_dir, &pair_id).await,
+        Command::RotateCode {
+            pair_id,
+            share_code,
+        } => rotate(&cli.runtime_dir, &pair_id, share_code).await,
         Command::Serve {
             listen,
             cert_file,
@@ -98,14 +107,13 @@ async fn main() -> Result<()> {
                 .with_writer(io::stderr)
                 .with_ansi(false)
                 .init();
+            let token_hash = match token_file {
+                Some(path) => digest(&read_token_file(&path).context("read access token file")?),
+                None => digest(default_token().context("relay requires --token-file")?),
+            };
             let tls = tls_config(&cert_file, &key_file)?;
-            let token = fs::read_to_string(&token_file).context("read access token file")?;
-            let token = token.trim();
-            if !valid_token(token) {
-                bail!("access token file must contain one valid Bearer token");
-            }
             let relay = Relay {
-                token_hash: digest(token),
+                token_hash,
                 store: Arc::new(Mutex::new(Store::open(state_dir)?)),
             };
             let _runtime_lock = private_directory(&cli.runtime_dir)?;
@@ -387,7 +395,7 @@ async fn admin_request(mut stream: UnixStream, relay: Relay) -> Result<()> {
     Ok(())
 }
 
-async fn rotate(dir: &Path, pair_id: &str) -> Result<()> {
+async fn rotate(dir: &Path, pair_id: &str, share_code: bool) -> Result<()> {
     if !valid_hex(pair_id, PAIR_ID_LEN) {
         bail!("invalid pair ID");
     }
@@ -406,8 +414,14 @@ async fn rotate(dir: &Path, pair_id: &str) -> Result<()> {
 
     match result {
         Rotation::Success { code, durable } => {
+            let pairing = Pairing::new(pair_id.to_owned(), code)
+                .context("invalid pairing credentials in rotation response")?;
             println!("Pair ID: {pair_id}");
-            println!("Pair code: {code}");
+            if share_code {
+                println!("Share code: {}", pairing.share_code());
+            } else {
+                println!("Pair code: {}", pairing.code());
+            }
             if !durable {
                 eprintln!("The code changed. The relay could not sync the state directory.");
             }
